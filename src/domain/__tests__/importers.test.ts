@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import * as XLSX from 'xlsx';
 import {
   parseCsvRecipes,
   parseOcrRecipeText,
   parseRecipeFromHtml,
+  parseSpreadsheetBuffer,
 } from '../importers';
 
 describe('importers', () => {
@@ -23,6 +25,51 @@ describe('importers', () => {
       expect(recipes[0].steps).toHaveLength(3);
       expect(recipes[0].notes).toBe('Use warm broth');
       expect(recipes[0].sourceType).toBe('spreadsheet');
+    });
+
+    it('extracts recipe URLs from link-only spreadsheets, unnamed columns, and headerless URL lists', () => {
+      const linkCsv = [
+        'Recipe,Website,Notes',
+        '"Creamy Tuscan Salmon",https://example.com/creamy-tuscan-salmon,"Kids loved this"',
+        ',https://example.com/spicy-vodka-rigatoni/',
+      ].join('\n');
+
+      const linked = parseCsvRecipes(linkCsv);
+      expect(linked).toHaveLength(2);
+      expect(linked[0].title).toBe('Creamy Tuscan Salmon');
+      expect(linked[0].sourceUrl).toBe('https://example.com/creamy-tuscan-salmon');
+      expect(linked[0].notes).toBe('Kids loved this');
+      expect(linked[0].ingredients).toHaveLength(0);
+
+      expect(linked[1].title).toBe('Spicy Vodka Rigatoni');
+      expect(linked[1].sourceUrl).toBe('https://example.com/spicy-vodka-rigatoni/');
+
+      const bareUrls = [
+        'https://example.com/lemon-garlic-chicken/',
+        'https://example.com/crispy-tofu-bowls',
+      ].join('\n');
+      const fromBare = parseCsvRecipes(bareUrls);
+      expect(fromBare).toHaveLength(2);
+      expect(fromBare[0].sourceUrl).toBe('https://example.com/lemon-garlic-chicken/');
+      expect(fromBare[0].title).toBe('Lemon Garlic Chicken');
+      expect(fromBare[1].sourceUrl).toBe('https://example.com/crispy-tofu-bowls');
+    });
+
+    it('extracts embedded cell hyperlinks from Excel .xlsx spreadsheets', () => {
+      const ws = XLSX.utils.aoa_to_sheet([
+        ['Recipe', 'Notes'],
+        ['Baked Feta Pasta', 'Great on busy weeknights'],
+      ]);
+      ws.A2.l = { Target: 'https://example.com/baked-feta-pasta' };
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Recipes');
+      const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+      const parsed = parseSpreadsheetBuffer(buf);
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0].title).toBe('Baked Feta Pasta');
+      expect(parsed[0].sourceUrl).toBe('https://example.com/baked-feta-pasta');
+      expect(parsed[0].notes).toBe('Great on busy weeknights');
     });
   });
 

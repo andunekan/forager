@@ -23,7 +23,6 @@ import {
 import {
   parseCsvRecipes,
   parseOcrRecipeText,
-  parseRecipeFromHtml,
   parseSpreadsheetBuffer,
   SAMPLE_SPREADSHEET_CSV,
 } from '../domain/importers';
@@ -33,6 +32,11 @@ import {
   preprocessPhotoForOcr,
   type PhotoScanMode,
 } from '../domain/photoOcr';
+import {
+  enrichSpreadsheetRecipesFromLinks,
+  fetchRecipeFromUrl,
+  type EnrichedRecipeEntry,
+} from '../domain/recipeFetcher';
 import { importRecipeFromActiveTab, isChromeExtension } from '../extension/chromeBridge';
 import {
   clearGoogleSheetsAccessToken,
@@ -118,13 +122,20 @@ export function AddRecipeModal({
   const activePage = photoPages[Math.min(activePageIndex, Math.max(0, photoPages.length - 1))] ?? null;
 
   // Spreadsheet & Google Sheets state
-  const [sheetPreview, setSheetPreview] = useState<Recipe[]>([]);
+  const [sheetEntries, setSheetEntries] = useState<EnrichedRecipeEntry[]>([]);
+  const [sheetFetchProgress, setSheetFetchProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
+  const sheetAbortRef = useRef<AbortController | null>(null);
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [sheetSourceTitle, setSheetSourceTitle] = useState<string | null>(null);
   const [googleSheetUrl, setGoogleSheetUrl] = useState('');
   const [googleSheetsBusy, setGoogleSheetsBusy] = useState(false);
   const [driveSheets, setDriveSheets] = useState<DriveSheetSummary[]>([]);
   const [showDrivePicker, setShowDrivePicker] = useState(false);
+
+  const sheetPreview = sheetEntries.map((entry) => entry.recipe);
 
   useEffect(() => {
     saveToStorage(GEMINI_KEY_STORAGE, geminiApiKey.trim());
@@ -133,6 +144,7 @@ export function AddRecipeModal({
   useEffect(() => {
     return () => {
       streamRef.current?.getTracks().forEach((t) => t.stop());
+      sheetAbortRef.current?.abort();
     };
   }, []);
 
@@ -217,24 +229,13 @@ export function AddRecipeModal({
     setUrlPreview(null);
 
     try {
-      const resp = await fetch('/api/fetch-recipe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: trimmed }),
-      });
-      const data = (await resp.json()) as { html?: string; url?: string; error?: string };
-
-      if (!resp.ok || !data.html) {
-        setLinkError(
-          data.error || 'Could not fetch that link directly — paste the recipe text below instead.',
-        );
+      const parsed = await fetchRecipeFromUrl(trimmed);
+      if (parsed) {
+        setUrlPreview(parsed);
       } else {
-        const parsed = parseRecipeFromHtml(data.html, data.url || trimmed);
-        if (parsed) {
-          setUrlPreview(parsed);
-        } else {
-          setLinkError('No structured recipe found on that page — paste the recipe text below.');
-        }
+        setLinkError(
+          'Could not read a structured recipe from that link — paste the recipe text below instead.',
+        );
       }
     } catch {
       setLinkError('Could not reach that link — you can paste the recipe text below instead.');
@@ -487,6 +488,47 @@ export function AddRecipeModal({
     }
   };
 
+  const loadAndHydrateSheetRecipes = async (parsed: Recipe[], sourceLabel: string | null) => {
+    sheetAbortRef.current?.abort();
+    const controller = new AbortController();
+    sheetAbortRef.current = controller;
+
+    setSheetSourceTitle(sourceLabel);
+    const initialEntries: EnrichedRecipeEntry[] = parsed.map((recipe) => ({
+      recipe,
+      status:
+        recipe.ingredients.length === 0 && Boolean(recipe.sourceUrl)
+          ? 'pending'
+          : 'complete',
+    }));
+    setSheetEntries(initialEntries);
+
+    const linkCount = initialEntries.filter((e) => e.status === 'pending').length;
+    if (linkCount === 0) {
+      setSheetFetchProgress(null);
+      return;
+    }
+
+    setSheetFetchProgress({ completed: 0, total: linkCount });
+    const finalEntries = await enrichSpreadsheetRecipesFromLinks(parsed, {
+      signal: controller.signal,
+      onProgress: (progress) => {
+        if (sheetAbortRef.current === controller) {
+          setSheetEntries(progress.entries);
+          setSheetFetchProgress({
+            completed: progress.completed,
+            total: progress.total,
+          });
+        }
+      },
+    });
+
+    if (sheetAbortRef.current === controller) {
+      setSheetEntries(finalEntries);
+      setSheetFetchProgress(null);
+    }
+  };
+
   const handleSpreadsheetFile = async (file: File | undefined) => {
     if (!file) return;
     setSheetError(null);
@@ -510,9 +552,10 @@ export function AddRecipeModal({
       }
 
       if (parsed.length === 0) {
-        setSheetError('No recipes found. Include a Title and Ingredients column.');
+        setSheetEntries([]);
+        setSheetError('No recipes found. Include recipe links or Title and Ingredients columns.');
       } else {
-        setSheetPreview(parsed);
+        void loadAndHydrateSheetRecipes(parsed, null);
       }
     } catch {
       setSheetError('Could not read that spreadsheet. Try a .csv or .xlsx file.');
@@ -533,9 +576,11 @@ export function AddRecipeModal({
     const target = sheetUrlOrId.trim();
     if (!target) return;
 
+    sheetAbortRef.current?.abort();
     setGoogleSheetsBusy(true);
     setSheetError(null);
-    setSheetPreview([]);
+    setSheetEntries([]);
+    setSheetFetchProgress(null);
     setSheetSourceTitle(null);
 
     try {
@@ -543,12 +588,11 @@ export function AddRecipeModal({
       const result = await importRecipesFromGoogleSheet(target, token);
       if (result.recipes.length === 0) {
         setSheetError(
-          `No recipes found in "${result.title}". Include a Title and Ingredients header row.`,
+          `No recipes found in "${result.title}". Include recipe links or Title and Ingredients columns.`,
         );
       } else {
-        setSheetPreview(result.recipes);
-        setSheetSourceTitle(result.title);
         setShowDrivePicker(false);
+        void loadAndHydrateSheetRecipes(result.recipes, result.title);
       }
     } catch (err) {
       if (err instanceof GoogleApiError && err.status === 401) {
@@ -1326,7 +1370,7 @@ export function AddRecipeModal({
                   Choose a .csv or .xlsx spreadsheet
                 </span>
                 <span style={{ fontSize: '0.78rem', color: 'var(--ink-muted)' }}>
-                  Columns: Title, Servings, Prep Minutes, Ingredients, Instructions, Notes
+                  Supports recipe links (auto-fetched) or Title, Ingredients &amp; Instructions columns
                 </span>
                 <input
                   type="file"
@@ -1356,20 +1400,62 @@ export function AddRecipeModal({
                 </p>
               )}
 
-              {sheetPreview.length > 0 && (
+              {sheetEntries.length > 0 && (
                 <div className="form-grid">
                   {sheetSourceTitle && (
                     <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--sage-ink)', fontWeight: 500 }}>
                       Loaded from &ldquo;{sheetSourceTitle}&rdquo;
                     </p>
                   )}
+
+                  {sheetFetchProgress && (
+                    <div
+                      role="status"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '0.5rem',
+                        padding: '0.55rem 0.75rem',
+                        borderRadius: '10px',
+                        background: 'rgba(230, 240, 227, 0.5)',
+                        fontSize: '0.82rem',
+                        color: 'var(--sage-ink)',
+                      }}
+                    >
+                      <span>
+                        Retrieving recipes from links… ({sheetFetchProgress.completed} of{' '}
+                        {sheetFetchProgress.total})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          sheetAbortRef.current?.abort();
+                          setSheetFetchProgress(null);
+                        }}
+                      >
+                        Stop
+                      </button>
+                    </div>
+                  )}
+
                   <div className="picker-list">
-                    {sheetPreview.map((rec) => (
+                    {sheetEntries.map(({ recipe: rec, status }) => (
                       <div key={rec.id} className="picker-item" style={{ cursor: 'default' }}>
-                        <div>
-                          <div style={{ fontWeight: 500, fontSize: '0.9rem' }}>{rec.title}</div>
-                          <div className="recipe-card-meta">
-                            {rec.ingredients.length} ingredients · {rec.servings} servings
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', minWidth: 0 }}>
+                          {rec.image && <img src={rec.image} alt="" className="picker-thumb" />}
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 500, fontSize: '0.9rem' }}>{rec.title}</div>
+                            <div className="recipe-card-meta">
+                              {status === 'fetching' || status === 'pending'
+                                ? 'Retrieving recipe from link…'
+                                : status === 'failed'
+                                  ? 'Link saved · couldn’t auto-fetch ingredients'
+                                  : status === 'fetched'
+                                    ? `Retrieved · ${rec.ingredients.length} ingredients · ${rec.servings} servings`
+                                    : `${rec.ingredients.length} ingredients · ${rec.servings} servings`}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -1379,12 +1465,15 @@ export function AddRecipeModal({
                     <button
                       type="button"
                       className="btn btn-sage"
+                      disabled={Boolean(sheetFetchProgress)}
                       onClick={() => {
                         onAddRecipes(sheetPreview, addToWeek);
                         onClose();
                       }}
                     >
-                      Import {sheetPreview.length} recipe{sheetPreview.length === 1 ? '' : 's'}
+                      {sheetFetchProgress
+                        ? `Fetching ${sheetFetchProgress.completed}/${sheetFetchProgress.total}…`
+                        : `Import ${sheetPreview.length} recipe${sheetPreview.length === 1 ? '' : 's'}`}
                     </button>
                   </div>
                 </div>

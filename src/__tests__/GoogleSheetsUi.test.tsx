@@ -97,4 +97,52 @@ describe('Google Sheets Drive import & export UI', () => {
     );
     expect(onExported).toHaveBeenCalledTimes(1);
   });
+
+  it('automatically retrieves full recipe details when uploading a spreadsheet containing recipe links', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({
+        url: 'https://example.com/honey-carrots',
+        html: `<html><head><script type="application/ld+json">${JSON.stringify({
+          '@context': 'https://schema.org',
+          '@type': 'Recipe',
+          name: 'Roasted Honey Carrots & Chickpeas',
+          recipeYield: '4 servings',
+          totalTime: 'PT35M',
+          recipeIngredient: ['1 lb carrots', '1 can chickpeas'],
+          recipeInstructions: [
+            { '@type': 'HowToStep', text: 'Toss carrots and chickpeas with honey and olive oil.' },
+            { '@type': 'HowToStep', text: 'Roast at 425F for 25 min.' },
+          ],
+        })}</script></head><body></body></html>`,
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onAddRecipes = vi.fn();
+    const user = userEvent.setup();
+    render(<AddRecipeModal firebaseEnabled onClose={vi.fn()} onAddRecipes={onAddRecipes} />);
+
+    await user.click(screen.getByRole('tab', { name: /spreadsheet/i }));
+
+    const csvWithLink =
+      'Recipe,Link,Notes\n' +
+      '"Honey Carrots",https://example.com/honey-carrots,"Great holiday side"';
+    const file = new File([csvWithLink], 'links.csv', { type: 'text/csv' });
+    await user.upload(screen.getByLabelText(/upload spreadsheet/i), file);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(await screen.findByText('Roasted Honey Carrots & Chickpeas')).toBeInTheDocument();
+    expect(screen.getByText(/retrieved · 2 ingredients/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /import 1 recipe/i }));
+    expect(onAddRecipes).toHaveBeenCalledTimes(1);
+    const imported = onAddRecipes.mock.calls[0][0] as Recipe[];
+    expect(imported[0].ingredients).toHaveLength(2);
+    expect(imported[0].notes).toBe('Great holiday side');
+  });
 });

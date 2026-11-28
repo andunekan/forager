@@ -118,45 +118,73 @@ describe('googleSheets', () => {
     expect(files[0].name).toBe('Family Favorites');
   });
 
-  it('imports recipes from a Google Sheet by fetching metadata and first-tab values', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          properties: { title: 'Weeknight Dinners' },
-          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_abc/edit',
-          sheets: [{ properties: { title: 'Recipes' } }],
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          values: [
-            ['Title', 'Servings', 'Prep Minutes', 'Ingredients', 'Instructions', 'Notes'],
-            [
-              'Crispy Gnocchi with Sage',
-              '4',
-              '20',
-              '1 lb potato gnocchi\n3 tbsp butter\n10 sage leaves',
-              'Brown butter with sage.\nPan-fry gnocchi until golden.',
-              'Top with lemon zest.',
+  it('imports recipes from a Google Sheet including rich cell hyperlinks', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        properties: { title: 'Weeknight Dinners' },
+        spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/1SheetAbcDefGhiJkl12345/edit',
+        sheets: [
+          {
+            properties: { title: 'Recipes' },
+            data: [
+              {
+                rowData: [
+                  {
+                    values: [
+                      { formattedValue: 'Title' },
+                      { formattedValue: 'Servings' },
+                      { formattedValue: 'Prep Minutes' },
+                      { formattedValue: 'Ingredients' },
+                      { formattedValue: 'Instructions' },
+                      { formattedValue: 'Notes' },
+                    ],
+                  },
+                  {
+                    values: [
+                      { formattedValue: 'Crispy Gnocchi with Sage' },
+                      { formattedValue: '4' },
+                      { formattedValue: '20' },
+                      { formattedValue: '1 lb potato gnocchi\n3 tbsp butter\n10 sage leaves' },
+                      { formattedValue: 'Brown butter with sage.\nPan-fry gnocchi until golden.' },
+                      { formattedValue: 'Top with lemon zest.' },
+                    ],
+                  },
+                  {
+                    values: [
+                      {
+                        formattedValue: 'Honey Garlic Chicken',
+                        hyperlink: 'https://example.com/honey-garlic-chicken',
+                      },
+                      { formattedValue: '' },
+                      { formattedValue: '' },
+                      { formattedValue: '' },
+                      { formattedValue: '' },
+                      { formattedValue: 'Make double sauce' },
+                    ],
+                  },
+                ],
+              },
             ],
-          ],
-        }),
-      });
+          },
+        ],
+      }),
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     const result = await importRecipesFromGoogleSheet(
       'https://docs.google.com/spreadsheets/d/1SheetAbcDefGhiJkl12345/edit#gid=0',
       'oauth-token-2',
     );
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(result.title).toBe('Weeknight Dinners');
-    expect(result.recipes).toHaveLength(1);
+    expect(result.recipes).toHaveLength(2);
     expect(result.recipes[0].title).toBe('Crispy Gnocchi with Sage');
     expect(result.recipes[0].ingredients).toHaveLength(3);
     expect(result.recipes[0].steps).toHaveLength(2);
+    expect(result.recipes[1].title).toBe('Honey Garlic Chicken');
+    expect(result.recipes[1].sourceUrl).toBe('https://example.com/honey-garlic-chicken');
+    expect(result.recipes[1].notes).toBe('Make double sauce');
   });
 
   it('exports recipes by creating a formatted Google Sheet in the user Drive', async () => {

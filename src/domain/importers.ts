@@ -66,28 +66,94 @@ function parseCsvRows(csvText: string): string[][] {
   return rows;
 }
 
-export function rowsToRecipes(rows: string[][]): Recipe[] {
-  if (rows.length < 2) return [];
-  const headers = rows[0].map((h) => h.toLowerCase().trim());
+const HTTP_URL_RE = /https?:\/\/[^\s<>")']+/i;
+
+export function extractHttpUrl(value: string): string | undefined {
+  const match = value.match(HTTP_URL_RE);
+  return match ? match[0].replace(/[.,;]+$/, '') : undefined;
+}
+
+export function titleFromUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const segments = parsed.pathname
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => s && !/^(recipe|recipes|blog|post|posts|food|\d{4}|\d{1,2})$/i.test(s));
+    const slug = segments[segments.length - 1] || parsed.hostname.replace(/^www\./, '');
+    const cleaned = decodeURIComponent(slug)
+      .replace(/\.[a-z0-9]{2,5}$/i, '')
+      .replace(/[-_]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) return 'Linked Recipe';
+    return cleaned.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+  } catch {
+    return 'Linked Recipe';
+  }
+}
+
+export function rowsToRecipes(
+  rows: string[][],
+  rowLinks?: Array<string | undefined>,
+): Recipe[] {
+  if (rows.length === 0) return [];
+
+  // Detect headerless lists where even row 0 is already a recipe URL
+  const firstRowHasUrl = rows[0].some((cell) => Boolean(extractHttpUrl(cell)));
+  const looksLikeHeader =
+    !firstRowHasUrl &&
+    rows.length >= 2 &&
+    rows[0].some((h) =>
+      /\b(title|name|recipe|meal|dish|serving|yield|prep|time|min|ingredient|instruction|step|direction|method|note|tip|url|link|source|website|web|protein|category|image|photo)\b/i.test(
+        h,
+      ),
+    );
+
+  const headers = looksLikeHeader ? rows[0].map((h) => h.toLowerCase().trim()) : [];
+  const dataRows = looksLikeHeader ? rows.slice(1) : rows;
+  const dataLinks = looksLikeHeader ? rowLinks?.slice(1) : rowLinks;
+
+  if (dataRows.length === 0) return [];
 
   const findCol = (aliases: string[]): number =>
     headers.findIndex((h) => aliases.some((a) => h.includes(a)));
 
-  const titleCol = findCol(['title', 'name', 'recipe']);
-  const servingsCol = findCol(['serving', 'yield']);
-  const prepCol = findCol(['prep', 'time', 'min']);
-  const ingCol = findCol(['ingredient']);
-  const stepCol = findCol(['instruction', 'step', 'direction', 'method']);
-  const notesCol = findCol(['note', 'tip', 'comment']);
-  const urlCol = findCol(['url', 'link', 'source']);
-  const imgCol = findCol(['image', 'photo']);
+  const titleCol = looksLikeHeader ? findCol(['title', 'name', 'recipe', 'meal', 'dish']) : -1;
+  const servingsCol = looksLikeHeader ? findCol(['serving', 'yield']) : -1;
+  const prepCol = looksLikeHeader ? findCol(['prep', 'time', 'min']) : -1;
+  const ingCol = looksLikeHeader ? findCol(['ingredient']) : -1;
+  const stepCol = looksLikeHeader ? findCol(['instruction', 'step', 'direction', 'method']) : -1;
+  const notesCol = looksLikeHeader ? findCol(['note', 'tip', 'comment']) : -1;
+  const urlCol = looksLikeHeader ? findCol(['url', 'link', 'source', 'website', 'web']) : -1;
+  const imgCol = looksLikeHeader ? findCol(['image', 'photo']) : -1;
 
   const now = new Date().toISOString();
   const recipes: Recipe[] = [];
 
-  for (const row of rows.slice(1)) {
-    const title = (titleCol >= 0 ? row[titleCol] : row[0])?.trim();
-    if (!title) continue;
+  dataRows.forEach((row, idx) => {
+    // Check explicit URL column, then rich cell hyperlink, then scan cells for any http(s) URL
+    const explicitUrl = urlCol >= 0 ? extractHttpUrl(row[urlCol] ?? '') : undefined;
+    const cellHyperlink = dataLinks?.[idx] ? extractHttpUrl(dataLinks[idx] ?? '') : undefined;
+    let detectedUrl = explicitUrl || cellHyperlink;
+    if (!detectedUrl) {
+      for (const cell of row) {
+        const found = extractHttpUrl(cell ?? '');
+        if (found) {
+          detectedUrl = found;
+          break;
+        }
+      }
+    }
+
+    let title = (titleCol >= 0 ? row[titleCol] : row[0])?.trim() ?? '';
+    if (title && extractHttpUrl(title) === title) {
+      title = '';
+    }
+    if (!title && detectedUrl) {
+      title = titleFromUrl(detectedUrl);
+    }
+    if (!title) return;
 
     const servingsRaw = servingsCol >= 0 ? row[servingsCol] : '4';
     const servingsNum = parseInt(String(servingsRaw).match(/\d+/)?.[0] ?? '4', 10) || 4;
@@ -98,7 +164,6 @@ export function rowsToRecipes(rows: string[][]): Recipe[] {
     const ingList = splitListField(ingCol >= 0 ? row[ingCol] ?? '' : '');
     const stepList = splitListField(stepCol >= 0 ? row[stepCol] ?? '' : '');
     const notes = notesCol >= 0 ? (row[notesCol] ?? '').trim() : '';
-    const sourceUrl = urlCol >= 0 ? (row[urlCol] ?? '').trim() || undefined : undefined;
     const image = imgCol >= 0 ? (row[imgCol] ?? '').trim() || undefined : undefined;
 
     recipes.push({
@@ -110,12 +175,12 @@ export function rowsToRecipes(rows: string[][]): Recipe[] {
       ingredients: ingList.map((raw) => parseIngredient(raw)),
       steps: stepList.length > 0 ? stepList : ['Prepare ingredients and cook to taste.'],
       notes,
-      sourceUrl,
+      sourceUrl: detectedUrl,
       sourceType: 'spreadsheet',
       createdAt: now,
       updatedAt: now,
     });
-  }
+  });
 
   return recipes;
 }
@@ -129,11 +194,35 @@ export function parseSpreadsheetBuffer(buffer: ArrayBuffer): Recipe[] {
   const sheetName = workbook.SheetNames[0];
   if (!sheetName) return [];
   const sheet = workbook.Sheets[sheetName];
-  const rawRows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
-  const stringRows = rawRows.map((row) =>
-    (Array.isArray(row) ? row : []).map((cell) => String(cell ?? '').trim()),
-  );
-  return rowsToRecipes(stringRows);
+  const ref = sheet['!ref'];
+  if (!ref) return [];
+
+  const range = XLSX.utils.decode_range(ref);
+  const stringRows: string[][] = [];
+  const rowLinks: Array<string | undefined> = [];
+
+  for (let r = range.s.r; r <= range.e.r; r += 1) {
+    const rowValues: string[] = [];
+    let rowLink: string | undefined;
+
+    for (let c = range.s.c; c <= range.e.c; c += 1) {
+      const addr = XLSX.utils.encode_cell({ r, c });
+      const cell = sheet[addr] as (XLSX.CellObject & { l?: { Target?: string } }) | undefined;
+      const text = cell?.w ?? (cell?.v != null ? String(cell.v) : '');
+      rowValues.push(text.trim());
+
+      if (!rowLink && cell?.l?.Target) {
+        rowLink = extractHttpUrl(cell.l.Target);
+      }
+    }
+
+    if (rowValues.some((v) => v.length > 0) || rowLink) {
+      stringRows.push(rowValues);
+      rowLinks.push(rowLink);
+    }
+  }
+
+  return rowsToRecipes(stringRows, rowLinks);
 }
 
 export const SAMPLE_SPREADSHEET_CSV = [

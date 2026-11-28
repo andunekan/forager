@@ -171,6 +171,25 @@ export async function listDriveSpreadsheets(
   return data.files ?? [];
 }
 
+interface GoogleSheetCellData {
+  formattedValue?: string;
+  hyperlink?: string;
+  textFormatRuns?: Array<{ format?: { link?: { uri?: string } } }>;
+}
+
+interface GoogleSheetGridResponse {
+  properties?: { title?: string };
+  spreadsheetUrl?: string;
+  sheets?: Array<{
+    properties?: { title?: string };
+    data?: Array<{
+      rowData?: Array<{
+        values?: GoogleSheetCellData[];
+      }>;
+    }>;
+  }>;
+}
+
 export async function importRecipesFromGoogleSheet(
   spreadsheetIdOrUrl: string,
   accessToken: string,
@@ -181,46 +200,61 @@ export async function importRecipesFromGoogleSheet(
   }
 
   const authHeaders = { Authorization: `Bearer ${accessToken}` };
+  const fields =
+    'properties.title,spreadsheetUrl,sheets(properties.title,data.rowData.values(formattedValue,hyperlink,textFormatRuns.format.link.uri))';
 
-  // 1. Fetch spreadsheet title and first tab name
-  const metaResp = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=properties.title,spreadsheetUrl,sheets.properties.title`,
+  // Fetch spreadsheet metadata, cell values, AND rich cell hyperlinks in one call
+  const gridResp = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?includeGridData=true&fields=${encodeURIComponent(fields)}`,
     { headers: authHeaders },
   );
-  if (!metaResp.ok) {
-    return parseGoogleError(metaResp, 'Google Sheets');
+  if (!gridResp.ok) {
+    return parseGoogleError(gridResp, 'Google Sheets');
   }
 
-  const meta = (await metaResp.json()) as {
-    properties?: { title?: string };
-    spreadsheetUrl?: string;
-    sheets?: Array<{ properties?: { title?: string } }>;
-  };
+  const grid = (await gridResp.json()) as GoogleSheetGridResponse;
+  const sheetTitle = grid.properties?.title || 'Google Sheet';
+  const rowData = grid.sheets?.[0]?.data?.[0]?.rowData ?? [];
 
-  const sheetTitle = meta.properties?.title || 'Google Sheet';
-  const firstTab = meta.sheets?.[0]?.properties?.title || 'Sheet1';
-  const escapedTab = `'${firstTab.replace(/'/g, "''")}'`;
+  const rows: string[][] = [];
+  const rowLinks: Array<string | undefined> = [];
 
-  // 2. Fetch cell values from the first tab
-  const valuesResp = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(escapedTab)}`,
-    { headers: authHeaders },
-  );
-  if (!valuesResp.ok) {
-    return parseGoogleError(valuesResp, 'Google Sheets');
+  for (const row of rowData) {
+    const cells = row.values ?? [];
+    const values: string[] = [];
+    let foundLink: string | undefined;
+
+    for (const cell of cells) {
+      const text = String(cell.formattedValue ?? '').trim();
+      values.push(text);
+
+      if (!foundLink) {
+        if (cell.hyperlink) {
+          foundLink = cell.hyperlink.trim();
+        } else if (cell.textFormatRuns) {
+          for (const run of cell.textFormatRuns) {
+            const uri = run.format?.link?.uri?.trim();
+            if (uri) {
+              foundLink = uri;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (values.some((v) => v.length > 0) || foundLink) {
+      rows.push(values);
+      rowLinks.push(foundLink);
+    }
   }
 
-  const valuesData = (await valuesResp.json()) as { values?: unknown[][] };
-  const rows = (valuesData.values ?? []).map((row) =>
-    (Array.isArray(row) ? row : []).map((cell) => String(cell ?? '').trim()),
-  );
-
-  const recipes = rowsToRecipes(rows);
+  const recipes = rowsToRecipes(rows, rowLinks);
   return {
     spreadsheetId,
     title: sheetTitle,
     sheetUrl:
-      meta.spreadsheetUrl ||
+      grid.spreadsheetUrl ||
       `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
     recipes,
   };
