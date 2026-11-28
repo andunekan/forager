@@ -145,6 +145,44 @@ export function subscribeToAuth(
   });
 }
 
+let cachedSheetsToken: { token: string; expiresAt: number } | null = null;
+
+export function clearGoogleSheetsAccessToken(): void {
+  cachedSheetsToken = null;
+}
+
+export async function requestGoogleSheetsAccessToken(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedSheetsToken && Date.now() < cachedSheetsToken.expiresAt) {
+    return cachedSheetsToken.token;
+  }
+
+  const auth = getFirebaseAuth();
+  if (!auth) {
+    throw new Error('Firebase Google sign-in is not configured yet.');
+  }
+
+  const provider = new GoogleAuthProvider();
+  provider.addScope('https://www.googleapis.com/auth/spreadsheets');
+  provider.addScope('https://www.googleapis.com/auth/drive.metadata.readonly');
+  if (auth.currentUser?.email) {
+    provider.setCustomParameters({ login_hint: auth.currentUser.email });
+  }
+
+  const result = await signInWithPopup(auth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = credential?.accessToken;
+  if (!accessToken) {
+    throw new Error('Google did not return a Sheets access token — please try signing in again.');
+  }
+
+  // Google OAuth access tokens typically live 60 minutes; cache safely for 50 minutes
+  cachedSheetsToken = {
+    token: accessToken,
+    expiresAt: Date.now() + 50 * 60 * 1000,
+  };
+  return accessToken;
+}
+
 export async function signInWithGoogle(): Promise<FirebaseUserSummary | null> {
   const auth = getFirebaseAuth();
   if (!auth) {
@@ -156,6 +194,7 @@ export async function signInWithGoogle(): Promise<FirebaseUserSummary | null> {
 }
 
 export async function signOutUser(): Promise<void> {
+  clearGoogleSheetsAccessToken();
   const auth = getFirebaseAuth();
   if (!auth) return;
   await signOut(auth);

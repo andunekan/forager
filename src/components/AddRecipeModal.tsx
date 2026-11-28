@@ -4,6 +4,7 @@ import {
   Camera,
   Download,
   FileSpreadsheet,
+  FolderOpen,
   Globe,
   Link2,
   Plus,
@@ -13,6 +14,12 @@ import {
   Utensils,
   X,
 } from 'lucide-react';
+import {
+  GoogleApiError,
+  importRecipesFromGoogleSheet,
+  listDriveSpreadsheets,
+  type DriveSheetSummary,
+} from '../domain/googleSheets';
 import {
   parseCsvRecipes,
   parseOcrRecipeText,
@@ -28,7 +35,9 @@ import {
 } from '../domain/photoOcr';
 import { importRecipeFromActiveTab, isChromeExtension } from '../extension/chromeBridge';
 import {
+  clearGoogleSheetsAccessToken,
   isFirebaseAppCheckConfigured,
+  requestGoogleSheetsAccessToken,
   type FirebaseUserSummary,
 } from '../firebase/firebaseClient';
 import { extractRecipeWithFirebaseAi } from '../firebase/firebaseVision';
@@ -108,9 +117,14 @@ export function AddRecipeModal({
   const hasDirectGeminiKey = Boolean(geminiApiKey.trim());
   const activePage = photoPages[Math.min(activePageIndex, Math.max(0, photoPages.length - 1))] ?? null;
 
-  // Spreadsheet state
+  // Spreadsheet & Google Sheets state
   const [sheetPreview, setSheetPreview] = useState<Recipe[]>([]);
   const [sheetError, setSheetError] = useState<string | null>(null);
+  const [sheetSourceTitle, setSheetSourceTitle] = useState<string | null>(null);
+  const [googleSheetUrl, setGoogleSheetUrl] = useState('');
+  const [googleSheetsBusy, setGoogleSheetsBusy] = useState(false);
+  const [driveSheets, setDriveSheets] = useState<DriveSheetSummary[]>([]);
+  const [showDrivePicker, setShowDrivePicker] = useState(false);
 
   useEffect(() => {
     saveToStorage(GEMINI_KEY_STORAGE, geminiApiKey.trim());
@@ -513,6 +527,62 @@ export function AddRecipeModal({
     a.download = 'forager-recipes-template.csv';
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleImportGoogleSheet = async (sheetUrlOrId: string) => {
+    const target = sheetUrlOrId.trim();
+    if (!target) return;
+
+    setGoogleSheetsBusy(true);
+    setSheetError(null);
+    setSheetPreview([]);
+    setSheetSourceTitle(null);
+
+    try {
+      const token = await requestGoogleSheetsAccessToken();
+      const result = await importRecipesFromGoogleSheet(target, token);
+      if (result.recipes.length === 0) {
+        setSheetError(
+          `No recipes found in "${result.title}". Include a Title and Ingredients header row.`,
+        );
+      } else {
+        setSheetPreview(result.recipes);
+        setSheetSourceTitle(result.title);
+        setShowDrivePicker(false);
+      }
+    } catch (err) {
+      if (err instanceof GoogleApiError && err.status === 401) {
+        clearGoogleSheetsAccessToken();
+      }
+      setSheetError(
+        err instanceof Error ? err.message : 'Could not import that Google Sheet.',
+      );
+    } finally {
+      setGoogleSheetsBusy(false);
+    }
+  };
+
+  const handleBrowseDriveSheets = async () => {
+    setGoogleSheetsBusy(true);
+    setSheetError(null);
+    try {
+      const token = await requestGoogleSheetsAccessToken();
+      const sheets = await listDriveSpreadsheets(token);
+      setDriveSheets(sheets);
+      setShowDrivePicker(true);
+      if (sheets.length === 0) {
+        setSheetError('No Google Sheets found in your Google Drive.');
+      }
+    } catch (err) {
+      if (err instanceof GoogleApiError && err.status === 401) {
+        clearGoogleSheetsAccessToken();
+      }
+      setSheetError(
+        err instanceof Error ? err.message : 'Could not list spreadsheets from Google Drive.',
+      );
+    } finally {
+      setGoogleSheetsBusy(false);
+    }
   };
 
   return (
@@ -1174,6 +1244,82 @@ export function AddRecipeModal({
 
           {tab === 'spreadsheet' && (
             <div className="form-grid">
+              {firebaseEnabled && (
+                <div className="aisle-card" style={{ padding: '0.9rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.86rem', fontWeight: 500, color: 'var(--sage-ink)', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <FileSpreadsheet size={15} />
+                      Google Sheets from your Drive
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-surface btn-sm"
+                      disabled={googleSheetsBusy}
+                      onClick={() => void handleBrowseDriveSheets()}
+                    >
+                      <FolderOpen size={14} />
+                      {googleSheetsBusy && !googleSheetUrl.trim()
+                        ? 'Loading…'
+                        : 'Browse Google Drive'}
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleImportGoogleSheet(googleSheetUrl);
+                    }}
+                    style={{ display: 'flex', gap: '0.45rem' }}
+                  >
+                    <input
+                      type="text"
+                      className="field-input"
+                      value={googleSheetUrl}
+                      onChange={(e) => setGoogleSheetUrl(e.target.value)}
+                      placeholder="Paste Google Sheets link (docs.google.com/spreadsheets/d/…)"
+                      aria-label="Google Sheet link"
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-sage btn-sm"
+                      disabled={googleSheetsBusy || !googleSheetUrl.trim()}
+                      style={{ flexShrink: 0 }}
+                    >
+                      {googleSheetsBusy && googleSheetUrl.trim() ? 'Reading…' : 'Load sheet'}
+                    </button>
+                  </form>
+
+                  {showDrivePicker && driveSheets.length > 0 && (
+                    <div className="picker-list" style={{ maxHeight: '190px' }}>
+                      {driveSheets.map((sheet) => (
+                        <button
+                          key={sheet.id}
+                          type="button"
+                          className="picker-item"
+                          disabled={googleSheetsBusy}
+                          onClick={() => void handleImportGoogleSheet(sheet.id)}
+                        >
+                          <div style={{ textAlign: 'left', minWidth: 0 }}>
+                            <div style={{ fontWeight: 500, fontSize: '0.88rem' }}>{sheet.name}</div>
+                            {sheet.modifiedTime && (
+                              <div className="recipe-card-meta">
+                                Updated{' '}
+                                {new Date(sheet.modifiedTime).toLocaleDateString('en-US', {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  year: 'numeric',
+                                })}
+                              </div>
+                            )}
+                          </div>
+                          <FileSpreadsheet size={14} color="var(--sage-ink)" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <label className="dropzone">
                 <FileSpreadsheet size={22} color="var(--sage-ink)" />
                 <span style={{ fontSize: '0.9rem', fontWeight: 500 }}>
@@ -1187,7 +1333,10 @@ export function AddRecipeModal({
                   accept=".csv,.tsv,.xlsx,.xls,text/csv"
                   className="sr-only"
                   aria-label="Upload spreadsheet"
-                  onChange={(e) => void handleSpreadsheetFile(e.target.files?.[0])}
+                  onChange={(e) => {
+                    setSheetSourceTitle(null);
+                    void handleSpreadsheetFile(e.target.files?.[0]);
+                  }}
                 />
               </label>
 
@@ -1209,6 +1358,11 @@ export function AddRecipeModal({
 
               {sheetPreview.length > 0 && (
                 <div className="form-grid">
+                  {sheetSourceTitle && (
+                    <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--sage-ink)', fontWeight: 500 }}>
+                      Loaded from &ldquo;{sheetSourceTitle}&rdquo;
+                    </p>
+                  )}
                   <div className="picker-list">
                     {sheetPreview.map((rec) => (
                       <div key={rec.id} className="picker-item" style={{ cursor: 'default' }}>

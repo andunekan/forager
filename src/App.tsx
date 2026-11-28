@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   CalendarPlus,
+  FileSpreadsheet,
   Leaf,
   LogIn,
   Maximize2,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { AddRecipeModal } from './components/AddRecipeModal';
+import { ExportRecipesModal } from './components/ExportRecipesModal';
 import { GroceryListView } from './components/GroceryListView';
 import { RecipeDetailModal } from './components/RecipeDetailModal';
 import { WeekPlannerView } from './components/WeekPlannerView';
@@ -107,6 +109,7 @@ export default function App() {
   const [sortByProtein, setSortByProtein] = useState(false);
   const [selectedRecipeId, setSelectedRecipeId] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
   const [spotlightId, setSpotlightId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUserSummary | null>(null);
@@ -559,6 +562,14 @@ export default function App() {
               </button>
               <button
                 type="button"
+                className="btn btn-surface"
+                onClick={() => setShowExportModal(true)}
+              >
+                <FileSpreadsheet size={14} />
+                Export
+              </button>
+              <button
+                type="button"
                 className="btn btn-lavender"
                 onClick={handleSurpriseMe}
               >
@@ -775,6 +786,15 @@ export default function App() {
           onSignInWithGoogle={handleGoogleSignIn}
           onClose={() => setShowAddModal(false)}
           onAddRecipes={handleAddRecipes}
+        />
+      )}
+
+      {showExportModal && (
+        <ExportRecipesModal
+          recipes={recipes}
+          firebaseEnabled={firebaseEnabled}
+          onClose={() => setShowExportModal(false)}
+          onExported={(res) => showToast(`Exported ${res.count} recipes to Google Sheets`)}
         />
       )}
 

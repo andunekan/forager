@@ -66,7 +66,7 @@ function parseCsvRows(csvText: string): string[][] {
   return rows;
 }
 
-function rowsToRecipes(rows: string[][]): Recipe[] {
+export function rowsToRecipes(rows: string[][]): Recipe[] {
   if (rows.length < 2) return [];
   const headers = rows[0].map((h) => h.toLowerCase().trim());
 
