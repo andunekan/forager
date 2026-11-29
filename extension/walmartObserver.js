@@ -1,7 +1,7 @@
 // Passive, privacy-first Walmart Order History observer for Forager.
 // Runs on walmart.com and only inspects /orders, /my-items, or /purchase-history
 // pages (including SPA route changes) to automatically save newly visible
-// purchased SKUs with exact order-ID deduplication so items are never over-counted.
+// purchased SKUs with exact order-ID deduplication, purchase dates, and unit prices.
 (() => {
   const PENDING_KEY = 'forager.pendingWalmartSync';
   const STATUS_KEY = 'forager.walmartObserverStatus';
@@ -63,6 +63,93 @@
     return m ? m[1] : undefined;
   }
 
+  function parsePrice(raw) {
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw) || raw <= 0 || raw > 5000) return undefined;
+      return Math.round(raw * 100) / 100;
+    }
+    if (typeof raw === 'string') {
+      const cleaned = raw.replace(/,/g, '').trim();
+      const match = cleaned.match(/\$?\s*(\d+(?:\.\d{1,2})?)/);
+      if (!match) return undefined;
+      const num = Number.parseFloat(match[1]);
+      if (!Number.isFinite(num) || num <= 0 || num > 5000) return undefined;
+      return Math.round(num * 100) / 100;
+    }
+    if (raw && typeof raw === 'object') {
+      return (
+        parsePrice(raw.value) ??
+        parsePrice(raw.price) ??
+        parsePrice(raw.amount) ??
+        parsePrice(raw.priceString) ??
+        parsePrice(raw.displayValue)
+      );
+    }
+    return undefined;
+  }
+
+  function extractPriceFromNode(node) {
+    const info = node.priceInfo && typeof node.priceInfo === 'object' ? node.priceInfo : null;
+    const direct =
+      parsePrice(node.lastPrice) ??
+      parsePrice(node.unitPrice) ??
+      parsePrice(node.itemPrice) ??
+      parsePrice(node.currentPrice) ??
+      (info
+        ? parsePrice(info.unitPrice) ?? parsePrice(info.itemPrice) ?? parsePrice(info.currentPrice)
+        : undefined);
+    if (direct !== undefined) return direct;
+
+    const line =
+      (info ? parsePrice(info.linePrice) : undefined) ??
+      parsePrice(node.linePrice) ??
+      parsePrice(node.price);
+    if (line === undefined) return undefined;
+
+    const qty = Math.max(1, parseInt(String(node.quantity || node.qty || 1), 10) || 1);
+    if (qty > 1 && ((info && info.linePrice !== undefined) || node.linePrice !== undefined)) {
+      return Math.round((line / qty) * 100) / 100;
+    }
+    return line;
+  }
+
+  function extractPriceNearElement(el) {
+    let cur = el;
+    for (let depth = 0; cur && depth < 4; depth += 1) {
+      const priceEl = cur.querySelector('[data-automation-id*="price" i], [itemprop="price"]');
+      if (priceEl) {
+        const parsed = parsePrice(priceEl.getAttribute('content') || priceEl.textContent || '');
+        if (parsed !== undefined) return parsed;
+      }
+      const text = (cur.textContent || '').trim();
+      if (text.length <= 240) {
+        const dollarMatch = text.match(/\$\s*(\d+(?:\.\d{2})?)/);
+        if (dollarMatch) {
+          const parsed = parsePrice(dollarMatch[1]);
+          if (parsed !== undefined) return parsed;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return undefined;
+  }
+
+  function extractPageFallbackDate() {
+    const sample = (document.body?.innerText || '').slice(0, 4000);
+    const m = sample.match(
+      /\b(?:ordered|purchased|placed|delivered|picked\s*up)\s+(?:on\s+)?([A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b/i,
+    );
+    if (!m) return undefined;
+    const ms = Date.parse(m[1]);
+    return Number.isNaN(ms) ? undefined : new Date(ms).toISOString().slice(0, 10);
+  }
+
+  function normalizeDateDay(raw) {
+    if (!raw || typeof raw !== 'string') return undefined;
+    const ms = Date.parse(raw.trim());
+    return Number.isNaN(ms) ? undefined : new Date(ms).toISOString().slice(0, 10);
+  }
+
   function computeCount(orderIds) {
     const real = orderIds.filter((id) => REAL_ORDER_ID_RE.test(id));
     return real.length > 0 ? real.length : 1;
@@ -118,24 +205,48 @@
     return undefined;
   }
 
+  function detectOrderDateOnObject(node) {
+    for (const key of [
+      'orderDate',
+      'createdDate',
+      'purchaseDate',
+      'placedDate',
+      'deliveredDate',
+      'fulfillmentDate',
+      'lastPurchasedAt',
+    ]) {
+      const normalized = normalizeDateDay(node[key]);
+      if (normalized) return normalized;
+    }
+    return undefined;
+  }
+
   function collectVisibleItems(pageSourceKey) {
     const byId = new Map();
+    const pageFallbackDate = REAL_ORDER_ID_RE.test(pageSourceKey)
+      ? extractPageFallbackDate()
+      : undefined;
 
-    const add = (id, name, sourceKey, date) => {
+    const add = (id, name, sourceKey, date, price) => {
       if (!id || !name) return;
       const itemId = String(id).trim();
       const cleanName = String(name).replace(/\s+/g, ' ').trim();
       if (!/^\d{5,14}$/.test(itemId) || cleanName.length < 3) return;
       const key = sourceKey || pageSourceKey;
+      const cleanDate = normalizeDateDay(date) || pageFallbackDate;
+      const cleanPrice = parsePrice(price);
       const prev = byId.get(itemId);
       if (!prev) {
         const ids = [key];
+        const dates = cleanDate ? [cleanDate] : [];
         byId.set(itemId, {
           walmartItemId: itemId,
           productName: cleanName,
           packageLabel: extractPackage(cleanName),
           purchaseCount: computeCount(ids),
-          lastPurchasedAt: typeof date === 'string' ? date : undefined,
+          lastPrice: cleanPrice,
+          lastPurchasedAt: cleanDate,
+          purchaseDates: dates.length > 0 ? dates : undefined,
           orderIds: ids,
         });
       } else {
@@ -147,8 +258,15 @@
           prev.orderIds.push(key);
           prev.purchaseCount = computeCount(prev.orderIds);
         }
-        if (typeof date === 'string' && !prev.lastPurchasedAt) {
-          prev.lastPurchasedAt = date;
+        if (cleanDate) {
+          const set = new Set(prev.purchaseDates || []);
+          set.add(cleanDate);
+          const sorted = Array.from(set).sort();
+          prev.purchaseDates = sorted;
+          prev.lastPurchasedAt = sorted[sorted.length - 1];
+        }
+        if (cleanPrice !== undefined && prev.lastPrice === undefined) {
+          prev.lastPrice = cleanPrice;
         }
       }
     };
@@ -165,10 +283,7 @@
             return;
           }
           const nextOrderId = detectOrderIdOnObject(node) || ctxOrderId;
-          const nextDate =
-            (typeof node.orderDate === 'string' && node.orderDate) ||
-            (typeof node.lastPurchasedAt === 'string' && node.lastPurchasedAt) ||
-            ctxDate;
+          const nextDate = detectOrderDateOnObject(node) || ctxDate;
 
           const id = node.usItemId || node.itemId || node.catalogItemId || node.productId;
           const name =
@@ -178,7 +293,7 @@
               ? node.productInfo.name
               : '');
           if (id && name) {
-            add(id, name, nextOrderId || pageSourceKey, nextDate);
+            add(id, name, nextOrderId || pageSourceKey, nextDate, extractPriceFromNode(node));
           }
 
           Object.entries(node).forEach(([k, val]) => {
@@ -188,7 +303,7 @@
         };
 
         try {
-          walk(JSON.parse(nextScript.textContent), undefined, undefined);
+          walk(JSON.parse(nextScript.textContent), undefined, pageFallbackDate);
         } catch {
           // Ignore non-JSON script content
         }
@@ -214,7 +329,8 @@
         (withSlug ? slugToName(withSlug[1]) : '');
       if (rawName) {
         const orderKey = findEnclosingOrderId(anchor, pageSourceKey);
-        add(itemId, rawName, orderKey);
+        const price = extractPriceNearElement(anchor);
+        add(itemId, rawName, orderKey, pageFallbackDate, price);
       }
     });
 
@@ -228,7 +344,8 @@
       const name = (imgAlt.length >= 4 ? imgAlt : heading).replace(/\s+/g, ' ').trim();
       if (name.length >= 4) {
         const orderKey = findEnclosingOrderId(el, pageSourceKey);
-        add(itemId, name, orderKey);
+        const price = extractPriceNearElement(el);
+        add(itemId, name, orderKey, pageFallbackDate, price);
       }
     });
 
@@ -309,12 +426,24 @@
                   ...(Array.isArray(item.orderIds) ? item.orderIds : []),
                 ]),
               );
+              const mergedDates = Array.from(
+                new Set([
+                  ...(Array.isArray(prev.purchaseDates) ? prev.purchaseDates : []),
+                  ...(Array.isArray(item.purchaseDates) ? item.purchaseDates : []),
+                ]),
+              ).sort();
               map.set(item.walmartItemId, {
                 ...prev,
                 productName:
                   item.productName.length > prev.productName.length
                     ? item.productName
                     : prev.productName,
+                lastPrice: item.lastPrice ?? prev.lastPrice,
+                lastPurchasedAt:
+                  mergedDates.length > 0
+                    ? mergedDates[mergedDates.length - 1]
+                    : item.lastPurchasedAt || prev.lastPurchasedAt,
+                purchaseDates: mergedDates.length > 0 ? mergedDates : undefined,
                 orderIds: mergedIds,
                 purchaseCount: computeCount(mergedIds),
               });

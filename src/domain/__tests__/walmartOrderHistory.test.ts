@@ -234,4 +234,80 @@ describe('walmartOrderHistory', () => {
     expect(state.find((i) => i.walmartItemId === '18884270')).toBeUndefined();
     expect(state.find((i) => i.walmartItemId === '99988877')).toBeUndefined();
   });
+
+  it('extracts and stores unit prices and purchase dates from Walmart orders JSON, HTML, and CSV, keeping the newest price on merge', () => {
+    const olderOrderHtml = `
+      <html><body>
+        <p>Ordered Nov 5, 2026</p>
+        <script id="__NEXT_DATA__" type="application/json">
+          {
+            "props": {
+              "pageProps": {
+                "order": {
+                  "orderId": "20001000000001",
+                  "createdDate": "2026-11-05T14:20:00Z",
+                  "items": [
+                    {
+                      "usItemId": "17777211",
+                      "name": "Kerrygold Pure Irish Unsalted Butter, 8 oz",
+                      "quantity": 2,
+                      "priceInfo": { "linePrice": { "value": 8.48 } }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        </script>
+      </body></html>
+    `;
+    const newerOrderHtml = `
+      <html><body>
+        <p>Delivered Nov 19, 2026</p>
+        <script id="__NEXT_DATA__" type="application/json">
+          {
+            "props": {
+              "pageProps": {
+                "order": {
+                  "orderId": "20001000000002",
+                  "items": [
+                    {
+                      "usItemId": "17777211",
+                      "name": "Kerrygold Pure Irish Unsalted Butter, 8 oz",
+                      "priceInfo": { "unitPrice": { "displayValue": "$4.48" } }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        </script>
+      </body></html>
+    `;
+
+    const olderItems = parseWalmartOrdersPageSinglePass(olderOrderHtml, '20001000000001');
+    expect(olderItems[0].lastPrice).toBe(4.24); // $8.48 / 2 qty
+    expect(olderItems[0].lastPurchasedAt).toBe('2026-11-05');
+
+    const newerItems = parseWalmartOrdersPageSinglePass(newerOrderHtml, '20001000000002');
+    expect(newerItems[0].lastPrice).toBe(4.48);
+    expect(newerItems[0].lastPurchasedAt).toBe('2026-11-19'); // extracted from "Delivered Nov 19, 2026"
+
+    // Merging older after newer still preserves the newer order's price and both dates
+    let merged = mergeSyncedPurchaseHistory([], newerItems);
+    merged = mergeSyncedPurchaseHistory(merged, olderItems);
+    expect(merged[0].purchaseCount).toBe(2);
+    expect(merged[0].lastPrice).toBe(4.48);
+    expect(merged[0].lastPurchasedAt).toBe('2026-11-19');
+    expect(merged[0].purchaseDates).toEqual(['2026-11-05', '2026-11-19']);
+
+    // CSV Price & Order ID parsing
+    const csv = [
+      'Order ID,Order Date,Product Name,Item ID,Quantity,Price',
+      '20001000000003,2026-11-26,"Horizon Organic Whole Milk, 64 fl oz",10450114,1,$5.48',
+    ].join('\n');
+    const csvParsed = parseWalmartOrdersCsv(csv);
+    expect(csvParsed[0].lastPrice).toBe(5.48);
+    expect(csvParsed[0].orderIds).toEqual(['20001000000003']);
+  });
 });

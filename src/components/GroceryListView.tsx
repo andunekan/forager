@@ -32,6 +32,7 @@ import {
 } from '../domain/walmartCart';
 import {
   findPreferredSkuCandidates,
+  formatUsdPrice,
   parseWalmartOrdersCsv,
   parseWalmartOrdersHtml,
   parseWalmartOrdersJson,
@@ -827,6 +828,13 @@ export function GroceryListView({
                           : findPreferredSkuCandidates(line.groceryName, purchaseHistory, 5)
                         : [];
 
+                      const matchedPrice = line.walmartItemId
+                        ? formatUsdPrice(
+                            purchaseHistory.find((h) => h.walmartItemId === line.walmartItemId)
+                              ?.lastPrice,
+                          )
+                        : null;
+
                       return (
                         <div
                           key={line.groceryId}
@@ -846,6 +854,7 @@ export function GroceryListView({
                               <div className="cart-line-need">
                                 {isStapleLine ? 'Weekly staple' : `Need ${line.neededLabel}`}
                                 {line.walmartItemId ? ` · ${line.packageLabel}` : ' · not yet linked'}
+                                {matchedPrice && ` · ~${matchedPrice}`}
                                 {line.matchSource === 'linked' && (
                                   <span className="history-whisper">
                                     {isPreferred ? ' · preferred SKU' : ' · linked SKU'}

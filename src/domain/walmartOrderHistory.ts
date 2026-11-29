@@ -5,6 +5,8 @@ export interface WalmartPurchaseItem {
   productName: string;
   packageLabel?: string;
   purchaseCount: number;
+  /** Most recently observed unit/item price in USD (e.g. 4.98). */
+  lastPrice?: number;
   lastPurchasedAt?: string;
   /** Distinct purchase date strings (YYYY-MM-DD or ISO), sorted ascending. */
   purchaseDates?: string[];
@@ -199,6 +201,55 @@ function normalizePurchaseDates(
     .map(([dayKey]) => dayKey);
 }
 
+export function parsePriceValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0 || raw > 5000) return undefined;
+    return Math.round(raw * 100) / 100;
+  }
+  if (typeof raw === 'string') {
+    const cleaned = raw.replace(/,/g, '').trim();
+    const match = cleaned.match(/\$?\s*(\d+(?:\.\d{1,2})?)/);
+    if (!match) return undefined;
+    const num = Number.parseFloat(match[1]);
+    if (!Number.isFinite(num) || num <= 0 || num > 5000) return undefined;
+    return Math.round(num * 100) / 100;
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    return (
+      parsePriceValue(obj.value) ??
+      parsePriceValue(obj.price) ??
+      parsePriceValue(obj.amount) ??
+      parsePriceValue(obj.priceString) ??
+      parsePriceValue(obj.displayValue)
+    );
+  }
+  return undefined;
+}
+
+export function formatUsdPrice(price?: number): string | null {
+  if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return null;
+  return `$${price.toFixed(2)}`;
+}
+
+function pickLatestPrice(
+  prevPrice: number | undefined,
+  prevDate: string | undefined,
+  incomingPrice: number | undefined,
+  incomingDate: string | undefined,
+): number | undefined {
+  const pPrev = parsePriceValue(prevPrice);
+  const pNext = parsePriceValue(incomingPrice);
+  if (pNext === undefined) return pPrev;
+  if (pPrev === undefined) return pNext;
+  const prevMs = prevDate ? Date.parse(prevDate) : Number.NaN;
+  const nextMs = incomingDate ? Date.parse(incomingDate) : Number.NaN;
+  if (!Number.isNaN(prevMs) && !Number.isNaN(nextMs) && prevMs > nextMs) {
+    return pPrev;
+  }
+  return pNext;
+}
+
 function mergeTwoItems(
   prev: WalmartPurchaseItem,
   incoming: WalmartPurchaseItem,
@@ -239,6 +290,12 @@ function mergeTwoItems(
     productName: bestName,
     packageLabel: prev.packageLabel ?? incoming.packageLabel ?? extractPackageFromName(bestName),
     purchaseCount,
+    lastPrice: pickLatestPrice(
+      prev.lastPrice,
+      prev.lastPurchasedAt,
+      incoming.lastPrice,
+      incoming.lastPurchasedAt,
+    ),
     lastPurchasedAt: latestDate,
     purchaseDates: allDates.length > 0 ? allDates : undefined,
     orderIds: mergedIds.length > 0 ? mergedIds : undefined,
@@ -256,12 +313,14 @@ function mergeHistoryCore(
     if (!item.walmartItemId) continue;
     const ids = normalizeOrderIds(item.orderIds);
     const dates = normalizePurchaseDates(item.purchaseDates, item.lastPurchasedAt);
+    const price = parsePriceValue(item.lastPrice);
     map.set(item.walmartItemId, {
       ...item,
       purchaseCount:
         ids.length > 0
           ? computePurchaseCountFromOrderIds(ids, item.purchaseCount)
           : Math.max(1, item.purchaseCount || 1),
+      lastPrice: price,
       lastPurchasedAt: dates.length > 0 ? dates[dates.length - 1] : item.lastPurchasedAt,
       purchaseDates: dates.length > 0 ? dates : undefined,
       orderIds: ids.length > 0 ? ids : undefined,
@@ -274,6 +333,7 @@ function mergeHistoryCore(
     const cleanName = item.productName.trim();
     const ids = normalizeOrderIds(item.orderIds);
     const dates = normalizePurchaseDates(item.purchaseDates, item.lastPurchasedAt);
+    const price = parsePriceValue(item.lastPrice);
     if (!prev) {
       map.set(item.walmartItemId, {
         walmartItemId: item.walmartItemId,
@@ -283,6 +343,7 @@ function mergeHistoryCore(
           ids.length > 0
             ? computePurchaseCountFromOrderIds(ids, item.purchaseCount)
             : Math.max(1, item.purchaseCount || 1),
+        lastPrice: price,
         lastPurchasedAt: dates.length > 0 ? dates[dates.length - 1] : item.lastPurchasedAt,
         purchaseDates: dates.length > 0 ? dates : undefined,
         orderIds: ids.length > 0 ? ids : undefined,
@@ -339,6 +400,61 @@ function detectOrderIdOnObject(obj: Record<string, unknown>): string | undefined
   return undefined;
 }
 
+function detectOrderDateOnObject(obj: Record<string, unknown>): string | undefined {
+  for (const key of [
+    'orderDate',
+    'createdDate',
+    'purchaseDate',
+    'placedDate',
+    'deliveredDate',
+    'fulfillmentDate',
+    'lastPurchasedAt',
+  ]) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim() && !Number.isNaN(Date.parse(val.trim()))) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractPriceFromJsonObject(obj: Record<string, unknown>): number | undefined {
+  const priceInfo =
+    obj.priceInfo && typeof obj.priceInfo === 'object'
+      ? (obj.priceInfo as Record<string, unknown>)
+      : undefined;
+
+  const directUnit =
+    parsePriceValue(obj.lastPrice) ??
+    parsePriceValue(obj.unitPrice) ??
+    parsePriceValue(obj.itemPrice) ??
+    parsePriceValue(obj.currentPrice) ??
+    (priceInfo
+      ? parsePriceValue(priceInfo.unitPrice) ??
+        parsePriceValue(priceInfo.itemPrice) ??
+        parsePriceValue(priceInfo.currentPrice)
+      : undefined);
+
+  if (directUnit !== undefined) return directUnit;
+
+  const lineTotal =
+    (priceInfo ? parsePriceValue(priceInfo.linePrice) : undefined) ??
+    parsePriceValue(obj.linePrice) ??
+    parsePriceValue(obj.price);
+
+  if (lineTotal === undefined) return undefined;
+
+  const qtyRaw = obj.quantity ?? obj.qty;
+  const qty =
+    typeof qtyRaw === 'number' || typeof qtyRaw === 'string'
+      ? Math.max(1, parseInt(String(qtyRaw), 10) || 1)
+      : 1;
+  if (qty > 1 && (priceInfo?.linePrice !== undefined || obj.linePrice !== undefined)) {
+    return Math.round((lineTotal / qty) * 100) / 100;
+  }
+  return lineTotal;
+}
+
 function collectFromJsonNode(
   node: unknown,
   out: WalmartPurchaseItem[],
@@ -353,10 +469,7 @@ function collectFromJsonNode(
 
   const obj = node as Record<string, unknown>;
   const nextOrderId = detectOrderIdOnObject(obj) ?? context.orderId;
-  const nextOrderDate =
-    (typeof obj.orderDate === 'string' && obj.orderDate) ||
-    (typeof obj.lastPurchasedAt === 'string' && obj.lastPurchasedAt) ||
-    context.orderDate;
+  const nextOrderDate = detectOrderDateOnObject(obj) ?? context.orderDate;
 
   const idCandidate =
     obj.walmartItemId ??
@@ -389,6 +502,7 @@ function collectFromJsonNode(
       : nextOrderId
         ? [nextOrderId]
         : undefined;
+    const itemPrice = extractPriceFromJsonObject(obj);
 
     out.push({
       walmartItemId: itemId,
@@ -401,6 +515,7 @@ function collectFromJsonNode(
         itemOrderIds && itemOrderIds.length > 0
           ? computePurchaseCountFromOrderIds(itemOrderIds, explicitPurchaseCount)
           : explicitPurchaseCount,
+      lastPrice: itemPrice,
       lastPurchasedAt: nextOrderDate,
       orderIds: itemOrderIds,
     });
@@ -487,9 +602,20 @@ export function extractWalmartOrderLinks(html: string): string[] {
   return Array.from(orderIds).map((id) => `/orders/${id}`);
 }
 
+function extractOrderDateFromHtmlText(html: string): string | undefined {
+  const sample = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' ');
+  const m = sample.match(
+    /\b(?:ordered|purchased|placed|delivered|picked\s*up)\s+(?:on\s+)?([A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})\b/i,
+  );
+  if (!m) return undefined;
+  const ms = Date.parse(m[1]);
+  return Number.isNaN(ms) ? undefined : new Date(ms).toISOString().slice(0, 10);
+}
+
 function extractRawItemsFromHtml(html: string, sourceKey?: string): WalmartPurchaseItem[] {
   const collected: WalmartPurchaseItem[] = [];
   const defaultOrderId = sourceKey && REAL_ORDER_ID_RE.test(sourceKey) ? sourceKey : undefined;
+  const fallbackPageDate = defaultOrderId ? extractOrderDateFromHtmlText(html) : undefined;
 
   // 1. Extract from Walmart's Next.js embedded state (__NEXT_DATA__)
   const nextDataRegex = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/gi;
@@ -497,7 +623,10 @@ function extractRawItemsFromHtml(html: string, sourceKey?: string): WalmartPurch
   while ((scriptMatch = nextDataRegex.exec(html)) !== null) {
     try {
       const json = JSON.parse(scriptMatch[1].trim());
-      collectFromJsonNode(json, collected, { orderId: defaultOrderId });
+      collectFromJsonNode(json, collected, {
+        orderId: defaultOrderId,
+        orderDate: fallbackPageDate,
+      });
     } catch {
       // Ignore invalid JSON script blocks
     }
@@ -530,6 +659,7 @@ function extractRawItemsFromHtml(html: string, sourceKey?: string): WalmartPurch
         productName,
         packageLabel: extractPackageFromName(productName),
         purchaseCount: 1,
+        lastPurchasedAt: fallbackPageDate,
         orderIds: sourceKey ? [sourceKey] : undefined,
       });
     }
@@ -541,7 +671,7 @@ function extractRawItemsFromHtml(html: string, sourceKey?: string): WalmartPurch
 /**
  * Parses a single Walmart page (e.g. one order detail page or one /my-items page)
  * and deduplicates repeated DOM/JSON occurrences of the same SKU within that page
- * while preserving exact distinct orderIds so re-scanning never inflates counts.
+ * while preserving exact distinct orderIds, dates, and lastPrice.
  */
 export function parseWalmartOrdersPageSinglePass(
   html: string,
@@ -560,6 +690,7 @@ export function parseWalmartOrdersPageSinglePass(
           : undefined,
     );
     const itemDates = normalizePurchaseDates(item.purchaseDates, item.lastPurchasedAt);
+    const itemPrice = parsePriceValue(item.lastPrice);
     const prev = byId.get(item.walmartItemId);
     if (!prev) {
       byId.set(item.walmartItemId, {
@@ -568,6 +699,7 @@ export function parseWalmartOrdersPageSinglePass(
           itemIds.length > 0
             ? computePurchaseCountFromOrderIds(itemIds, item.purchaseCount)
             : Math.max(1, item.purchaseCount || 1),
+        lastPrice: itemPrice,
         lastPurchasedAt: itemDates.length > 0 ? itemDates[itemDates.length - 1] : item.lastPurchasedAt,
         purchaseDates: itemDates.length > 0 ? itemDates : undefined,
         orderIds: itemIds.length > 0 ? itemIds : undefined,
@@ -588,6 +720,12 @@ export function parseWalmartOrdersPageSinglePass(
           mergedIds.length > 0
             ? computePurchaseCountFromOrderIds(mergedIds, 1)
             : Math.max(prev.purchaseCount, item.purchaseCount || 1),
+        lastPrice: pickLatestPrice(
+          prev.lastPrice,
+          prev.lastPurchasedAt,
+          itemPrice,
+          itemDates.length > 0 ? itemDates[itemDates.length - 1] : item.lastPurchasedAt,
+        ),
         lastPurchasedAt:
           mergedDates.length > 0
             ? mergedDates[mergedDates.length - 1]
@@ -658,7 +796,9 @@ function rowsToPurchaseItems(rows: string[][]): WalmartPurchaseItem[] {
 
   const nameCol = findCol(['product', 'item name', 'title', 'name', 'description']);
   const idCol = findCol(['item id', 'itemid', 'usitemid', 'product id', 'sku', 'url', 'link', 'id']);
+  const orderCol = findCol(['order id', 'orderid', 'order #', 'order number']);
   const qtyCol = findCol(['qty', 'quantity', 'count']);
+  const priceCol = findCol(['unit price', 'item price', 'price', 'cost']);
   const dateCol = findCol(['date', 'purchased']);
 
   const collected: WalmartPurchaseItem[] = [];
@@ -686,13 +826,18 @@ function rowsToPurchaseItems(rows: string[][]): WalmartPurchaseItem[] {
 
     const qty = qtyCol >= 0 ? Math.max(1, parseInt(row[qtyCol], 10) || 1) : 1;
     const lastPurchasedAt = dateCol >= 0 ? row[dateCol]?.trim() || undefined : undefined;
+    const lastPrice = priceCol >= 0 ? parsePriceValue(row[priceCol]) : undefined;
+    const rawOrderId = orderCol >= 0 ? row[orderCol]?.trim() : '';
+    const orderIds = rawOrderId && REAL_ORDER_ID_RE.test(rawOrderId) ? [rawOrderId] : undefined;
 
     collected.push({
       walmartItemId: itemId,
       productName,
       packageLabel: extractPackageFromName(productName),
       purchaseCount: qty,
+      lastPrice,
       lastPurchasedAt,
+      orderIds,
     });
   }
 
@@ -842,12 +987,12 @@ export function findPreferredSkuCandidates(
 }
 
 export const SAMPLE_WALMART_ORDERS_CSV = [
-  'Order Date,Product Name,Item ID,Quantity',
-  '2026-11-12,"Good Seasons Italian Salad Dressing & Recipe Mix, 0.7 oz",10291641,3',
-  '2026-11-12,"Kerrygold Pure Irish Unsalted Butter, 8 oz",17777211,4',
-  '2026-11-05,"Horizon Organic Whole Vitamin D Milk, 64 fl oz",10450114,5',
-  '2026-11-05,"Raos Homemade Marinara Sauce, 24 oz",31008715,2',
-  '2026-10-28,"Marketside Sliced Sourdough Loaf, 24 oz",46652451,3',
+  'Order Date,Product Name,Item ID,Quantity,Price',
+  '2026-11-12,"Good Seasons Italian Salad Dressing & Recipe Mix, 0.7 oz",10291641,3,$1.48',
+  '2026-11-12,"Kerrygold Pure Irish Unsalted Butter, 8 oz",17777211,4,$4.24',
+  '2026-11-05,"Horizon Organic Whole Vitamin D Milk, 64 fl oz",10450114,5,$5.48',
+  '2026-11-05,"Raos Homemade Marinara Sauce, 24 oz",31008715,2,$6.88',
+  '2026-10-28,"Marketside Sliced Sourdough Loaf, 24 oz",46652451,3,$4.98',
 ].join('\n');
 
 // Clean, user-run snippet for walmart.com/orders or walmart.com/my-items

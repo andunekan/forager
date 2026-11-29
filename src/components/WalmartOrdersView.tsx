@@ -15,6 +15,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  formatUsdPrice,
   normalizeIngredientSkuKey,
   parseWalmartOrdersCsv,
   parseWalmartOrdersHtml,
@@ -521,6 +522,9 @@ export function WalmartOrdersView({
                         </a>
                         <div className="order-item-meta">
                           <span>Bought {item.purchaseCount}×</span>
+                          {formatUsdPrice(item.lastPrice) && (
+                            <span>· {formatUsdPrice(item.lastPrice)}</span>
+                          )}
                           <span>· #{item.walmartItemId}</span>
                           {item.packageLabel && <span>· {item.packageLabel}</span>}
                           {item.lastPurchasedAt && <span>· {item.lastPurchasedAt}</span>}
