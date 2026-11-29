@@ -135,11 +135,6 @@ export function WalmartOrdersView({
 
   const preferredEntries = useMemo(() => Object.entries(preferredSkus), [preferredSkus]);
 
-  const totalPurchases = useMemo(
-    () => purchaseHistory.reduce((sum, item) => sum + Math.max(1, item.purchaseCount || 1), 0),
-    [purchaseHistory],
-  );
-
   const visibleHistory = useMemo(() => {
     const q = search.trim().toLowerCase();
     let list = purchaseHistory.filter((item) => {
@@ -355,7 +350,7 @@ export function WalmartOrdersView({
         </div>
       </div>
 
-      {/* Live extension reading status & Forager account sync banner */}
+      {/* Live extension reading status & Forager account sync strip */}
       <div className="orders-status-card" role="status" aria-live="polite">
         <div className="orders-status-main">
           <div className="orders-status-row">
@@ -365,15 +360,19 @@ export function WalmartOrdersView({
             />
             <span className="orders-status-headline">{statusMeta.headline}</span>
           </div>
-          <p className="orders-status-detail">{statusMeta.detail}</p>
+          {(statusMeta.tone === 'watching' ||
+            statusMeta.tone === 'paused' ||
+            purchaseHistory.length === 0) && (
+            <p className="orders-status-detail">{statusMeta.detail}</p>
+          )}
         </div>
 
         <div className="orders-status-actions">
           {inExtension && (
-            <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
               <button
                 type="button"
-                className="btn btn-surface btn-sm"
+                className="btn btn-ghost btn-sm"
                 onClick={() => void openWalmartOrdersTab()}
               >
                 <ExternalLink size={13} />
@@ -407,18 +406,18 @@ export function WalmartOrdersView({
                   Check tab
                 </button>
               )}
-            </>
+            </div>
           )}
 
           {firebaseUser ? (
             <span className="sync-account-pill">
-              <CheckCircle2 size={14} />
+              <CheckCircle2 size={13} />
               Synced to {firebaseUser.email || firebaseUser.displayName || 'your account'}
             </span>
           ) : firebaseEnabled ? (
             <button
               type="button"
-              className="btn btn-mist btn-sm"
+              className="btn btn-ghost btn-sm"
               onClick={() => void onSignInWithGoogle()}
             >
               Sign in to sync
@@ -427,26 +426,10 @@ export function WalmartOrdersView({
         </div>
 
         {feedback && (
-          <div className="transform-feedback" style={{ marginTop: '0.2rem' }}>
+          <div className="transform-feedback" style={{ marginTop: '0.15rem' }}>
             <span>{feedback}</span>
           </div>
         )}
-      </div>
-
-      {/* Summary stats */}
-      <div className="orders-stats-row">
-        <div className="orders-stat-tile">
-          <span className="orders-stat-value">{purchaseHistory.length}</span>
-          <span className="orders-stat-label">Saved products</span>
-        </div>
-        <div className="orders-stat-tile">
-          <span className="orders-stat-value">{totalPurchases}</span>
-          <span className="orders-stat-label">Total purchases</span>
-        </div>
-        <div className="orders-stat-tile">
-          <span className="orders-stat-value">{preferredEntries.length}</span>
-          <span className="orders-stat-label">Preferred SKUs</span>
-        </div>
       </div>
 
       {/* Browsable order history list */}
@@ -454,13 +437,13 @@ export function WalmartOrdersView({
         <div className="orders-browser">
           <div className="orders-toolbar">
             <div className="search-wrap" style={{ flex: 1, minWidth: '180px' }}>
-              <Search size={15} />
+              <Search size={14} />
               <input
                 type="search"
                 className="search-input"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder={`Search ${purchaseHistory.length} Walmart items or SKU #…`}
+                placeholder={`Search ${purchaseHistory.length} items or SKU #…`}
                 aria-label="Search Walmart order history"
               />
             </div>
@@ -508,7 +491,7 @@ export function WalmartOrdersView({
               <p>No saved Walmart products match your filter.</p>
               <button
                 type="button"
-                className="btn btn-surface btn-sm"
+                className="btn btn-ghost btn-sm"
                 onClick={() => {
                   setSearch('');
                   setFilter('all');
@@ -533,22 +516,20 @@ export function WalmartOrdersView({
                           rel="noreferrer"
                           className="order-item-title"
                         >
-                          {item.productName}
-                          <ExternalLink size={12} aria-hidden="true" />
+                          <span className="order-item-title-text">{item.productName}</span>
+                          <ExternalLink size={11} aria-hidden="true" className="order-ext-icon" />
                         </a>
                         <div className="order-item-meta">
-                          <span>SKU #{item.walmartItemId}</span>
-                          <span>· Bought {item.purchaseCount}×</span>
+                          <span>Bought {item.purchaseCount}×</span>
+                          <span>· #{item.walmartItemId}</span>
                           {item.packageLabel && <span>· {item.packageLabel}</span>}
-                          {item.lastPurchasedAt && (
-                            <span>· Last ordered {item.lastPurchasedAt}</span>
-                          )}
+                          {item.lastPurchasedAt && <span>· {item.lastPurchasedAt}</span>}
                         </div>
                         {pinnedIngredients.length > 0 && (
                           <div className="order-pinned-tags">
                             {pinnedIngredients.map((key) => (
                               <span key={key} className="order-pinned-pill">
-                                <Pin size={11} aria-hidden="true" />
+                                <Pin size={10} aria-hidden="true" />
                                 Preferred for: {key}
                                 <button
                                   type="button"
@@ -564,7 +545,7 @@ export function WalmartOrdersView({
                         )}
                       </div>
 
-                      <div className="order-item-actions">
+                      <div className="order-item-actions row-quiet-action">
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -579,16 +560,16 @@ export function WalmartOrdersView({
                             }
                           }}
                         >
-                          <Pin size={13} />
+                          <Pin size={12} />
                           Pin SKU
                         </button>
                         <button
                           type="button"
-                          className="btn btn-surface btn-sm"
+                          className="btn btn-ghost btn-sm"
                           aria-label={`Add ${item.productName} to grocery list`}
                           onClick={() => onAddItemToList(item)}
                         >
-                          <Plus size={13} />
+                          <Plus size={12} />
                           List
                         </button>
                         <button
@@ -597,7 +578,7 @@ export function WalmartOrdersView({
                           aria-label={`Remove ${item.productName} from history`}
                           onClick={() => onRemoveHistoryItem(item.walmartItemId)}
                         >
-                          <Trash2 size={14} />
+                          <Trash2 size={13} />
                         </button>
                       </div>
                     </div>

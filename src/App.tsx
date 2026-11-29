@@ -721,44 +721,44 @@ export default function App() {
           <div className="view-header">
             <div>
               <h1 className="view-title">Your table</h1>
-              <p className="view-subtitle">{recipes.length} recipes collected</p>
+              <p className="view-subtitle">{recipes.length} recipes</p>
             </div>
 
             <div className="library-controls">
               <div className="search-wrap">
-                <Search size={15} />
+                <Search size={14} />
                 <input
                   type="search"
                   className="search-input"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search recipes or ingredients…"
+                  placeholder="Search recipes…"
                   aria-label="Search recipes"
                 />
               </div>
               <button
                 type="button"
-                className={`btn ${sortByProtein ? 'btn-sage' : 'btn-surface'}`}
+                className={`btn btn-sm ${sortByProtein ? 'btn-sage' : 'btn-ghost'}`}
                 aria-pressed={sortByProtein}
                 onClick={() => setSortByProtein((prev) => !prev)}
               >
-                <ArrowUpDown size={14} />
+                <ArrowUpDown size={13} />
                 By protein
               </button>
               <button
                 type="button"
-                className="btn btn-surface"
+                className="btn btn-ghost btn-sm"
                 onClick={() => setShowExportModal(true)}
               >
-                <FileSpreadsheet size={14} />
+                <FileSpreadsheet size={13} />
                 Export
               </button>
               <button
                 type="button"
-                className="btn btn-lavender"
+                className="btn btn-ghost btn-sm"
                 onClick={handleSurpriseMe}
               >
-                <Sparkles size={15} />
+                <Sparkles size={13} />
                 Surprise me
               </button>
             </div>

@@ -95,21 +95,21 @@ export function WeekPlannerView({
           <h1 className="view-title">Next week</h1>
           <p className="view-subtitle">
             {plan.length === 0
-              ? 'Sketch out one meal for each day you plan to cook.'
-              : `${plan.length} meal${plan.length === 1 ? '' : 's'} planned · drag to move days`}
+              ? 'One meal per day · drag to rearrange'
+              : `${plan.length} meal${plan.length === 1 ? '' : 's'} · drag to rearrange`}
           </p>
         </div>
 
         <div className="library-controls">
           {suggestion && (
-            <button type="button" className="btn btn-blush" onClick={handleInspireNextDay}>
-              <Sparkles size={15} />
+            <button type="button" className="btn btn-ghost btn-sm" onClick={handleInspireNextDay}>
+              <Sparkles size={14} />
               Inspire a meal
             </button>
           )}
-          <button type="button" className="btn btn-sage" onClick={onGoToList}>
+          <button type="button" className="btn btn-sage btn-sm" onClick={onGoToList}>
             Ingredients
-            <ArrowRight size={15} />
+            <ArrowRight size={14} />
           </button>
         </div>
       </div>

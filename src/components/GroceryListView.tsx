@@ -12,7 +12,6 @@ import {
   Plus,
   RefreshCw,
   ShoppingBag,
-  Sparkles,
   Trash2,
   Upload,
   X,
@@ -297,9 +296,8 @@ export function GroceryListView({
           />
           <span className="grocery-item-text">
             <span className="grocery-item-main">{staple.name}</span>
-            <span className="staple-meta-row">
-              <span className="staple-cadence-pill">{staple.cadenceLabel}</span>
-              <span className="grocery-item-source">{staple.reasonLabel}</span>
+            <span className="grocery-item-source">
+              {staple.cadenceLabel} · {staple.reasonLabel}
             </span>
           </span>
         </label>
@@ -307,12 +305,12 @@ export function GroceryListView({
         {onMuteStaple && (
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn row-quiet-action"
             aria-label={`Hide ${staple.name} from weekly staples`}
             title="Not a weekly staple"
             onClick={() => onMuteStaple(staple)}
           >
-            <X size={14} />
+            <X size={13} />
           </button>
         )}
       </li>
@@ -342,15 +340,18 @@ export function GroceryListView({
         <div>
           <h1 className="view-title">Grocery list</h1>
           <p className="view-subtitle">
-            {totalRemainingCount} item{totalRemainingCount === 1 ? '' : 's'} for this week’s order (
-            {remainingRecipe.length} from recipes · {selectedStapleItems.length} staple
-            {selectedStapleItems.length === 1 ? '' : 's'})
+            {remainingRecipe.length} recipe · {selectedStapleItems.length} staple
+            {selectedStapleItems.length === 1 ? '' : 's'}
           </p>
         </div>
 
         <div className="library-controls">
-          <button type="button" className="btn btn-surface" onClick={() => void handleCopyList()}>
-            {copied ? <Check size={15} /> : <Copy size={15} />}
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => void handleCopyList()}
+          >
+            {copied ? <Check size={14} /> : <Copy size={14} />}
             {copied ? 'Copied' : 'Copy list'}
           </button>
         </div>
@@ -361,14 +362,14 @@ export function GroceryListView({
           {/* Group 1: Recipe ingredients */}
           <section className="list-group" aria-label="Recipe ingredients">
             <div className="list-group-header">
-              <div>
+              <div className="list-group-heading-row">
                 <h2 className="list-group-title">Recipe ingredients</h2>
-                <p className="list-group-sub">
-                  {remainingRecipe.length} of {items.length} left from your planned meals
-                </p>
+                <span className="list-group-count">
+                  {remainingRecipe.length} of {items.length}
+                </span>
               </div>
               {items.length === 0 && (
-                <button type="button" className="btn btn-surface btn-sm" onClick={onGoToWeek}>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={onGoToWeek}>
                   Plan your week
                 </button>
               )}
@@ -415,11 +416,11 @@ export function GroceryListView({
                             {item.custom && (
                               <button
                                 type="button"
-                                className="icon-btn"
+                                className="icon-btn row-quiet-action"
                                 aria-label={`Remove ${item.name}`}
                                 onClick={() => onRemoveExtraItem(item.id)}
                               >
-                                <Trash2 size={14} />
+                                <Trash2 size={13} />
                               </button>
                             )}
                           </li>
@@ -431,8 +432,7 @@ export function GroceryListView({
               </div>
             ) : (
               <div className="staples-empty-inline">
-                No meals planned for this week yet — add recipes in Week view and their ingredients
-                will gather here automatically.
+                No meals planned yet — add recipes in Week view.
               </div>
             )}
           </section>
@@ -440,16 +440,13 @@ export function GroceryListView({
           {/* Group 2: Weekly staples */}
           <section className="list-group list-group-staples" aria-label="Weekly staples">
             <div className="list-group-header">
-              <div>
-                <h2 className="list-group-title">
-                  <Sparkles size={16} aria-hidden="true" />
-                  Weekly staples
-                </h2>
-                <p className="list-group-sub">
-                  {proposedStaples.length > 0
-                    ? `${selectedStapleIds.size} of ${proposedStaples.length} selected · inferred from your regular purchases`
-                    : 'Regular groceries apart from recipes · learns from what you order'}
-                </p>
+              <div className="list-group-heading-row">
+                <h2 className="list-group-title">Weekly staples</h2>
+                {proposedStaples.length > 0 && (
+                  <span className="list-group-count">
+                    {selectedStapleIds.size} of {proposedStaples.length}
+                  </span>
+                )}
               </div>
 
               <div className="list-group-actions">
@@ -474,7 +471,7 @@ export function GroceryListView({
                 {onAddCustomStaple && (
                   <button
                     type="button"
-                    className="btn btn-surface btn-sm"
+                    className="btn btn-ghost btn-sm"
                     onClick={() => setShowAddStapleForm((prev) => !prev)}
                   >
                     <Plus size={13} />
@@ -501,7 +498,7 @@ export function GroceryListView({
                     className="field-input"
                     value={newStapleInput}
                     onChange={(e) => setNewStapleInput(e.target.value)}
-                    placeholder="e.g. Whole milk, Greek yogurt, Bananas, Bread…"
+                    placeholder="e.g. Whole milk, Greek yogurt, Bananas…"
                     aria-label="Add weekly staple"
                   />
                   <button
@@ -528,7 +525,7 @@ export function GroceryListView({
                         }}
                       >
                         <span className="sku-candidate-name">{item.productName}</span>
-                        <span className="sku-candidate-meta">Bought {item.purchaseCount}×</span>
+                        <span className="sku-candidate-meta">{item.purchaseCount}×</span>
                       </button>
                     ))}
                   </div>
@@ -542,8 +539,7 @@ export function GroceryListView({
                   <ul className="grocery-items">{dueStaples.map(renderStapleRow)}</ul>
                 ) : (
                   <p className="staples-all-stocked-note">
-                    All of your regular staples look stocked for this week — expand below if you’re
-                    running low early.
+                    All regular staples look stocked this week.
                   </p>
                 )}
 
@@ -565,7 +561,7 @@ export function GroceryListView({
                     </button>
 
                     {showStockedStaples && (
-                      <ul className="grocery-items" style={{ marginTop: '0.45rem' }}>
+                      <ul className="grocery-items" style={{ marginTop: '0.35rem' }}>
                         {stockedStaples.map(renderStapleRow)}
                       </ul>
                     )}
@@ -575,9 +571,8 @@ export function GroceryListView({
             ) : (
               <div className="aisle-card staples-onboarding-card">
                 <p className="staples-onboarding-text">
-                  Sync your Walmart order history in <strong>Orders</strong> so Forager can infer
-                  the milk, yogurt, fruit, bread, and essentials you buy regularly — or tap a few
-                  staples to start teaching it now:
+                  Sync orders in <strong>Orders</strong> to infer staples automatically, or add a
+                  few to start:
                 </p>
                 {onAddCustomStaple && (
                   <div className="staples-quick-chips">
@@ -602,15 +597,12 @@ export function GroceryListView({
           <div className="walmart-panel">
             <h2>Walmart {modeLabel}</h2>
             <p>
-              {mappedCount} of {totalRemainingCount} items matched
-              {selectedStapleItems.length > 0
-                ? ` (${remainingRecipe.length} recipe + ${selectedStapleItems.length} staple${selectedStapleItems.length === 1 ? '' : 's'})`
-                : ''}
-              {historyMatchCount > 0 ? ` · ${historyMatchCount} from your orders` : ''}.
+              {mappedCount} of {totalRemainingCount} ready
+              {historyMatchCount > 0 ? ` · ${historyMatchCount} from your orders` : ''}
             </p>
             <button
               type="button"
-              className="btn btn-mist"
+              className="btn btn-sage"
               onClick={() => {
                 setSentBatches({});
                 setSheetTab('cart');
@@ -619,7 +611,7 @@ export function GroceryListView({
               }}
               disabled={totalRemainingCount === 0}
             >
-              <ShoppingBag size={15} />
+              <ShoppingBag size={14} />
               Review &amp; add to Walmart Cart
             </button>
             {onOpenOrders && (
