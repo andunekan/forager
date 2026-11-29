@@ -2,15 +2,21 @@ import { getAI, getGenerativeModel, GoogleAIBackend } from 'firebase/ai';
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import {
+  browserLocalPersistence,
   getAuth,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithPopup,
   signOut,
   type Auth,
   type User,
 } from 'firebase/auth';
 import { getFirestore, type Firestore } from 'firebase/firestore';
+import { isChromeExtension } from '../extension/chromeBridge';
+import { requestExtensionAuthViaHostedPopup } from './extensionAuth';
 
 export interface FirebaseUserSummary {
   uid: string;
@@ -54,6 +60,7 @@ function readFirebaseEnv(): FirebaseEnvConfig | null {
 }
 
 let cachedApp: FirebaseApp | null = null;
+let cachedAuth: Auth | null = null;
 let appCheckInitialized = false;
 
 export function isFirebaseConfigured(): boolean {
@@ -61,6 +68,7 @@ export function isFirebaseConfigured(): boolean {
 }
 
 export function isFirebaseAppCheckConfigured(): boolean {
+  if (isChromeExtension()) return false;
   return Boolean(readFirebaseEnv()?.recaptchaSiteKey);
 }
 
@@ -82,7 +90,12 @@ export function getFirebaseApp(): FirebaseApp | null {
           appId: config.appId,
         });
 
-  if (!appCheckInitialized && config.recaptchaSiteKey && typeof window !== 'undefined') {
+  if (
+    !appCheckInitialized &&
+    config.recaptchaSiteKey &&
+    typeof window !== 'undefined' &&
+    !isChromeExtension()
+  ) {
     try {
       initializeAppCheck(cachedApp, {
         provider: new ReCaptchaEnterpriseProvider(config.recaptchaSiteKey),
@@ -98,8 +111,24 @@ export function getFirebaseApp(): FirebaseApp | null {
 }
 
 export function getFirebaseAuth(): Auth | null {
+  if (cachedAuth) return cachedAuth;
   const app = getFirebaseApp();
-  return app ? getAuth(app) : null;
+  if (!app) return null;
+
+  if (isChromeExtension()) {
+    try {
+      cachedAuth = initializeAuth(app, {
+        persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+      });
+      return cachedAuth;
+    } catch {
+      cachedAuth = getAuth(app);
+      return cachedAuth;
+    }
+  }
+
+  cachedAuth = getAuth(app);
+  return cachedAuth;
 }
 
 export function getFirebaseDb(): Firestore | null {
@@ -157,20 +186,37 @@ export async function requestGoogleSheetsAccessToken(forceRefresh = false): Prom
   }
 
   const auth = getFirebaseAuth();
-  if (!auth) {
+  const config = readFirebaseEnv();
+  if (!auth || !config) {
     throw new Error('Firebase Google sign-in is not configured yet.');
   }
 
-  const provider = new GoogleAuthProvider();
-  provider.addScope('https://www.googleapis.com/auth/spreadsheets');
-  provider.addScope('https://www.googleapis.com/auth/drive.metadata.readonly');
-  if (auth.currentUser?.email) {
-    provider.setCustomParameters({ login_hint: auth.currentUser.email });
+  let accessToken: string | null = null;
+
+  if (isChromeExtension()) {
+    const payload = await requestExtensionAuthViaHostedPopup({
+      projectId: config.projectId,
+      includeSheetsScopes: true,
+      loginHint: auth.currentUser?.email ?? undefined,
+    });
+    if (payload.idToken || payload.accessToken) {
+      const cred = GoogleAuthProvider.credential(payload.idToken, payload.accessToken);
+      await signInWithCredential(auth, cred);
+    }
+    accessToken = payload.accessToken;
+  } else {
+    const provider = new GoogleAuthProvider();
+    provider.addScope('https://www.googleapis.com/auth/spreadsheets');
+    provider.addScope('https://www.googleapis.com/auth/drive.metadata.readonly');
+    if (auth.currentUser?.email) {
+      provider.setCustomParameters({ login_hint: auth.currentUser.email });
+    }
+
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    accessToken = credential?.accessToken ?? null;
   }
 
-  const result = await signInWithPopup(auth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  const accessToken = credential?.accessToken;
   if (!accessToken) {
     throw new Error('Google did not return a Sheets access token — please try signing in again.');
   }
@@ -185,9 +231,20 @@ export async function requestGoogleSheetsAccessToken(forceRefresh = false): Prom
 
 export async function signInWithGoogle(): Promise<FirebaseUserSummary | null> {
   const auth = getFirebaseAuth();
-  if (!auth) {
+  const config = readFirebaseEnv();
+  if (!auth || !config) {
     throw new Error('Firebase is not configured yet.');
   }
+
+  if (isChromeExtension()) {
+    const payload = await requestExtensionAuthViaHostedPopup({
+      projectId: config.projectId,
+    });
+    const credential = GoogleAuthProvider.credential(payload.idToken, payload.accessToken);
+    const result = await signInWithCredential(auth, credential);
+    return toUserSummary(result.user);
+  }
+
   const provider = new GoogleAuthProvider();
   const result = await signInWithPopup(auth, provider);
   return toUserSummary(result.user);

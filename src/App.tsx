@@ -261,8 +261,12 @@ export default function App() {
       if (user) {
         showToast(`Signed in as ${user.displayName || user.email || 'Google user'}`);
       }
-    } catch {
-      showToast('Sign-in was cancelled or unavailable');
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message && !err.message.includes('popup-closed-by-user')
+          ? err.message
+          : 'Sign-in was cancelled or unavailable';
+      showToast(message);
     }
   };
 

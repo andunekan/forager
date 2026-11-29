@@ -24,5 +24,11 @@
   "background": {
     "service_worker": "background.js",
     "type": "module"
+  },
+  "externally_connectable": {
+    "matches": [
+      "https://forager-f0fbc.web.app/*",
+      "https://forager-f0fbc.firebaseapp.com/*"
+    ]
   }
 }
