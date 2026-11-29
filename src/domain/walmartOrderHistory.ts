@@ -6,6 +6,8 @@ export interface WalmartPurchaseItem {
   packageLabel?: string;
   purchaseCount: number;
   lastPurchasedAt?: string;
+  /** Distinct purchase date strings (YYYY-MM-DD or ISO), sorted ascending. */
+  purchaseDates?: string[];
   /** Distinct Walmart order IDs (or page source keys) where this SKU was observed. */
   orderIds?: string[];
 }
@@ -174,6 +176,29 @@ function computePurchaseCountFromOrderIds(orderIds: string[], fallbackCount: num
   return Math.max(1, fallbackCount || 1);
 }
 
+function normalizePurchaseDates(
+  dates?: string[],
+  singleDate?: string,
+): string[] {
+  const unique = new Map<string, number>();
+  const add = (raw?: string) => {
+    if (!raw || typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const ms = Date.parse(trimmed);
+    if (Number.isNaN(ms)) return;
+    const dayKey = new Date(ms).toISOString().slice(0, 10);
+    if (!unique.has(dayKey)) unique.set(dayKey, ms);
+  };
+  if (Array.isArray(dates)) {
+    for (const d of dates) add(d);
+  }
+  add(singleDate);
+  return Array.from(unique.entries())
+    .sort((a, b) => a[1] - b[1])
+    .map(([dayKey]) => dayKey);
+}
+
 function mergeTwoItems(
   prev: WalmartPurchaseItem,
   incoming: WalmartPurchaseItem,
@@ -184,6 +209,18 @@ function mergeTwoItems(
   const prevIds = normalizeOrderIds(prev.orderIds);
   const nextIds = normalizeOrderIds(incoming.orderIds);
   const mergedIds = normalizeOrderIds([...prevIds, ...nextIds]);
+  const mergedDates = normalizePurchaseDates(
+    [...(prev.purchaseDates ?? []), ...(incoming.purchaseDates ?? [])],
+    undefined,
+  );
+  const allDates = normalizePurchaseDates(
+    [...mergedDates, ...(prev.lastPurchasedAt ? [prev.lastPurchasedAt] : [])],
+    incoming.lastPurchasedAt,
+  );
+  const latestDate =
+    allDates.length > 0
+      ? allDates[allDates.length - 1]
+      : incoming.lastPurchasedAt || prev.lastPurchasedAt;
 
   let purchaseCount: number;
   if (mergedIds.length > 0) {
@@ -202,7 +239,8 @@ function mergeTwoItems(
     productName: bestName,
     packageLabel: prev.packageLabel ?? incoming.packageLabel ?? extractPackageFromName(bestName),
     purchaseCount,
-    lastPurchasedAt: incoming.lastPurchasedAt || prev.lastPurchasedAt,
+    lastPurchasedAt: latestDate,
+    purchaseDates: allDates.length > 0 ? allDates : undefined,
     orderIds: mergedIds.length > 0 ? mergedIds : undefined,
   };
 }
@@ -217,12 +255,15 @@ function mergeHistoryCore(
   for (const item of existing) {
     if (!item.walmartItemId) continue;
     const ids = normalizeOrderIds(item.orderIds);
+    const dates = normalizePurchaseDates(item.purchaseDates, item.lastPurchasedAt);
     map.set(item.walmartItemId, {
       ...item,
       purchaseCount:
         ids.length > 0
           ? computePurchaseCountFromOrderIds(ids, item.purchaseCount)
           : Math.max(1, item.purchaseCount || 1),
+      lastPurchasedAt: dates.length > 0 ? dates[dates.length - 1] : item.lastPurchasedAt,
+      purchaseDates: dates.length > 0 ? dates : undefined,
       orderIds: ids.length > 0 ? ids : undefined,
     });
   }
@@ -232,6 +273,7 @@ function mergeHistoryCore(
     const prev = map.get(item.walmartItemId);
     const cleanName = item.productName.trim();
     const ids = normalizeOrderIds(item.orderIds);
+    const dates = normalizePurchaseDates(item.purchaseDates, item.lastPurchasedAt);
     if (!prev) {
       map.set(item.walmartItemId, {
         walmartItemId: item.walmartItemId,
@@ -241,7 +283,8 @@ function mergeHistoryCore(
           ids.length > 0
             ? computePurchaseCountFromOrderIds(ids, item.purchaseCount)
             : Math.max(1, item.purchaseCount || 1),
-        lastPurchasedAt: item.lastPurchasedAt,
+        lastPurchasedAt: dates.length > 0 ? dates[dates.length - 1] : item.lastPurchasedAt,
+        purchaseDates: dates.length > 0 ? dates : undefined,
         orderIds: ids.length > 0 ? ids : undefined,
       });
     } else {
@@ -516,6 +559,7 @@ export function parseWalmartOrdersPageSinglePass(
           ? [sourceKey]
           : undefined,
     );
+    const itemDates = normalizePurchaseDates(item.purchaseDates, item.lastPurchasedAt);
     const prev = byId.get(item.walmartItemId);
     if (!prev) {
       byId.set(item.walmartItemId, {
@@ -524,12 +568,18 @@ export function parseWalmartOrdersPageSinglePass(
           itemIds.length > 0
             ? computePurchaseCountFromOrderIds(itemIds, item.purchaseCount)
             : Math.max(1, item.purchaseCount || 1),
+        lastPurchasedAt: itemDates.length > 0 ? itemDates[itemDates.length - 1] : item.lastPurchasedAt,
+        purchaseDates: itemDates.length > 0 ? itemDates : undefined,
         orderIds: itemIds.length > 0 ? itemIds : undefined,
       });
     } else {
       const bestName =
         item.productName.length > prev.productName.length ? item.productName : prev.productName;
       const mergedIds = normalizeOrderIds([...(prev.orderIds ?? []), ...itemIds]);
+      const mergedDates = normalizePurchaseDates(
+        [...(prev.purchaseDates ?? []), ...itemDates],
+        undefined,
+      );
       byId.set(item.walmartItemId, {
         walmartItemId: prev.walmartItemId,
         productName: bestName,
@@ -538,7 +588,11 @@ export function parseWalmartOrdersPageSinglePass(
           mergedIds.length > 0
             ? computePurchaseCountFromOrderIds(mergedIds, 1)
             : Math.max(prev.purchaseCount, item.purchaseCount || 1),
-        lastPurchasedAt: item.lastPurchasedAt || prev.lastPurchasedAt,
+        lastPurchasedAt:
+          mergedDates.length > 0
+            ? mergedDates[mergedDates.length - 1]
+            : item.lastPurchasedAt || prev.lastPurchasedAt,
+        purchaseDates: mergedDates.length > 0 ? mergedDates : undefined,
         orderIds: mergedIds.length > 0 ? mergedIds : undefined,
       });
     }

@@ -2043,6 +2043,178 @@ img {
   color: var(--ink-secondary);
 }
 
+/* ==========================================================================
+   List View — 2 Main Groupings (Recipe Ingredients & Weekly Staples)
+   ========================================================================== */
+
+.grocery-main-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 1.85rem;
+}
+
+.list-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+
+.list-group-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.list-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  font-family: var(--font-serif);
+  font-size: 1.25rem;
+  line-height: 1.2;
+  margin: 0;
+  color: var(--ink-primary);
+}
+
+.list-group-staples .list-group-title {
+  color: var(--sage-ink);
+}
+
+.list-group-sub {
+  margin: 0.18rem 0 0;
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+}
+
+.list-group-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.staples-card {
+  background: linear-gradient(165deg, rgba(230, 240, 227, 0.32), rgba(255, 255, 255, 0.96));
+  border-color: #d7e4d3;
+}
+
+.staple-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 10px;
+  transition: background-color 150ms, opacity 150ms;
+}
+
+.staple-row.selected {
+  background: rgba(230, 240, 227, 0.48);
+}
+
+.staple-row:not(.selected) {
+  opacity: 0.74;
+}
+
+.staple-row:hover {
+  opacity: 1;
+}
+
+.staple-meta-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  margin-top: 0.15rem;
+}
+
+.staple-cadence-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.48rem;
+  border-radius: var(--radius-pill);
+  background: var(--sage-bg);
+  color: var(--sage-ink);
+  font-size: 0.7rem;
+  font-weight: 500;
+}
+
+.staple-row.covered .staple-cadence-pill {
+  background: var(--mist-bg);
+  color: var(--mist-ink);
+}
+
+.add-staple-drawer {
+  background: var(--bg-surface);
+  border: 1px solid #d7e4d3;
+  border-radius: var(--radius-md);
+  padding: 0.8rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.staples-stocked-section {
+  margin-top: 0.7rem;
+  padding-top: 0.6rem;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.staples-stocked-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.79rem;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  padding: 0.2rem 0.35rem;
+  border-radius: 8px;
+}
+
+.staples-stocked-toggle:hover {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+
+.staples-all-stocked-note,
+.staples-empty-inline {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--ink-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 0.9rem 1rem;
+}
+
+.staples-all-stocked-note {
+  background: transparent;
+  border: none;
+  padding: 0.25rem 0;
+}
+
+.staples-onboarding-card {
+  background: linear-gradient(160deg, rgba(230, 240, 227, 0.38), rgba(239, 233, 248, 0.32));
+  border-color: #dce4dc;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.staples-onboarding-text {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--ink-secondary);
+}
+
+.staples-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+}
+
 .avatar-btn {
   width: 32px;
   height: 32px;

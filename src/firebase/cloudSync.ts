@@ -1,4 +1,8 @@
 import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
+import {
+  mergeStaplesLearning,
+  type StaplesLearningMap,
+} from '../domain/staplesEngine';
 import type { WalmartFulfillment } from '../domain/walmartCart';
 import {
   mergeSyncedPurchaseHistory,
@@ -14,6 +18,7 @@ export interface ForagerUserState {
   extraItems: GroceryItem[];
   walmartItemIds: Record<string, string>;
   preferredSkus?: Record<string, string>;
+  staplesLearning?: StaplesLearningMap;
   walmartHistory: WalmartPurchaseItem[];
   walmartFulfillment: WalmartFulfillment;
   walmartStoreId: string;
@@ -84,6 +89,7 @@ export function mergeLocalAndCloudState(
     extraItems: Array.from(extraMap.values()),
     walmartItemIds: { ...local.walmartItemIds, ...cloud.walmartItemIds },
     preferredSkus: { ...(local.preferredSkus ?? {}), ...(cloud.preferredSkus ?? {}) },
+    staplesLearning: mergeStaplesLearning(local.staplesLearning, cloud.staplesLearning),
     walmartHistory: mergedHistory,
     walmartFulfillment: cloud.walmartFulfillment || local.walmartFulfillment || 'pickup',
     walmartStoreId: cloud.walmartStoreId || local.walmartStoreId || '',

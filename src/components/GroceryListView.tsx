@@ -3,6 +3,8 @@ import {
   Bookmark,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -10,12 +12,18 @@ import {
   Plus,
   RefreshCw,
   ShoppingBag,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { AISLE_ORDER } from '../domain/groceryAggregator';
 import { formatQuantity, formatUnit } from '../domain/ingredientParser';
+import {
+  QUICK_STAPLE_SUGGESTIONS,
+  staplesToGroceryItems,
+  type ProposedStaple,
+} from '../domain/staplesEngine';
 import {
   buildWalmartCartBatches,
   extractWalmartItemId,
@@ -46,6 +54,8 @@ import type { GroceryItem } from '../types/recipe';
 
 interface GroceryListViewProps {
   items: GroceryItem[];
+  proposedStaples?: ProposedStaple[];
+  selectedStapleIds?: Set<string>;
   fulfillment: WalmartFulfillment;
   storeId: string;
   purchaseHistory: WalmartPurchaseItem[];
@@ -64,6 +74,11 @@ interface GroceryListViewProps {
   onSetWalmartItemId: (groceryId: string, itemId: string) => void;
   onSetPreferredSku?: (ingredientName: string, itemId: string, groceryId?: string) => void;
   onRemovePreferredSku?: (ingredientKey: string) => void;
+  onToggleStaple?: (staple: ProposedStaple, nextSelected: boolean) => void;
+  onMuteStaple?: (staple: ProposedStaple) => void;
+  onAddCustomStaple?: (name: string, walmartItemId?: string) => void;
+  onResetStapleSelection?: (mode: 'due' | 'none') => void;
+  onConfirmWeeklyOrder?: () => void;
   onOpenOrders?: () => void;
   onGoToWeek: () => void;
 }
@@ -84,6 +99,8 @@ async function readFileAsText(file: File): Promise<string> {
 
 export function GroceryListView({
   items,
+  proposedStaples = [],
+  selectedStapleIds = new Set<string>(),
   fulfillment,
   storeId,
   purchaseHistory,
@@ -102,6 +119,11 @@ export function GroceryListView({
   onSetWalmartItemId,
   onSetPreferredSku,
   onRemovePreferredSku,
+  onToggleStaple,
+  onMuteStaple,
+  onAddCustomStaple,
+  onResetStapleSelection,
+  onConfirmWeeklyOrder,
   onOpenOrders,
   onGoToWeek,
 }: GroceryListViewProps) {
@@ -118,10 +140,24 @@ export function GroceryListView({
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
   const [syncingHistory, setSyncingHistory] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
+  const [showStockedStaples, setShowStockedStaples] = useState(false);
+  const [showAddStapleForm, setShowAddStapleForm] = useState(false);
+  const [newStapleInput, setNewStapleInput] = useState('');
 
-  const remaining = items.filter((i) => !i.checked);
+  const remainingRecipe = items.filter((i) => !i.checked);
+  const selectedStapleItems = staplesToGroceryItems(proposedStaples, selectedStapleIds);
+  const combinedCartItems = [...items, ...selectedStapleItems];
+  const totalRemainingCount = remainingRecipe.length + selectedStapleItems.length;
+
+  const dueStaples = proposedStaples.filter(
+    (s) => s.dueThisWeek || selectedStapleIds.has(s.id) || s.coveredByRecipe,
+  );
+  const stockedStaples = proposedStaples.filter(
+    (s) => !s.dueThisWeek && !selectedStapleIds.has(s.id) && !s.coveredByRecipe,
+  );
+
   const walmartLines = matchWalmartProducts(
-    items,
+    combinedCartItems,
     fulfillment,
     purchaseHistory,
     preferredSkus,
@@ -150,16 +186,37 @@ export function GroceryListView({
     item.productName.toLowerCase().includes(historySearch.trim().toLowerCase()),
   );
 
+  const stapleHistoryMatches =
+    newStapleInput.trim().length >= 2
+      ? purchaseHistory
+          .filter((item) =>
+            item.productName.toLowerCase().includes(newStapleInput.trim().toLowerCase()),
+          )
+          .slice(0, 4)
+      : [];
+
   const handleCopyList = async () => {
-    const text = remaining
-      .map((item) => {
-        const qty = formatQuantity(item.quantity);
-        const unit = formatUnit(item.unit, item.quantity);
-        return `- ${[qty, unit, item.name].filter(Boolean).join(' ')}`;
-      })
-      .join('\n');
+    const recipeLines = remainingRecipe.map((item) => {
+      const qty = formatQuantity(item.quantity);
+      const unit = formatUnit(item.unit, item.quantity);
+      return `- ${[qty, unit, item.name].filter(Boolean).join(' ')}`;
+    });
+    const stapleLines = selectedStapleItems.map((item) => `- ${item.name}`);
+
+    const sections: string[] = [];
+    if (recipeLines.length > 0) {
+      sections.push(
+        stapleLines.length > 0
+          ? `Recipe ingredients:\n${recipeLines.join('\n')}`
+          : recipeLines.join('\n'),
+      );
+    }
+    if (stapleLines.length > 0) {
+      sections.push(`Weekly staples:\n${stapleLines.join('\n')}`);
+    }
+
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(sections.join('\n\n'));
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -223,7 +280,46 @@ export function GroceryListView({
     URL.revokeObjectURL(url);
   };
 
-  if (items.length === 0) {
+  const renderStapleRow = (staple: ProposedStaple) => {
+    const isSelected = selectedStapleIds.has(staple.id);
+    return (
+      <li
+        key={staple.id}
+        className={`staple-row ${isSelected ? 'selected' : ''} ${staple.coveredByRecipe ? 'covered' : ''}`}
+      >
+        <label className="grocery-check-label">
+          <input
+            type="checkbox"
+            className="grocery-checkbox"
+            checked={isSelected}
+            aria-label={`Include ${staple.name} in this week's order`}
+            onChange={() => onToggleStaple?.(staple, !isSelected)}
+          />
+          <span className="grocery-item-text">
+            <span className="grocery-item-main">{staple.name}</span>
+            <span className="staple-meta-row">
+              <span className="staple-cadence-pill">{staple.cadenceLabel}</span>
+              <span className="grocery-item-source">{staple.reasonLabel}</span>
+            </span>
+          </span>
+        </label>
+
+        {onMuteStaple && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={`Hide ${staple.name} from weekly staples`}
+            title="Not a weekly staple"
+            onClick={() => onMuteStaple(staple)}
+          >
+            <X size={14} />
+          </button>
+        )}
+      </li>
+    );
+  };
+
+  if (items.length === 0 && proposedStaples.length === 0) {
     return (
       <section className="empty-state" aria-label="Grocery list">
         <h2>Your list is clear</h2>
@@ -246,7 +342,9 @@ export function GroceryListView({
         <div>
           <h1 className="view-title">Grocery list</h1>
           <p className="view-subtitle">
-            {remaining.length} of {items.length} items left to pick up
+            {totalRemainingCount} item{totalRemainingCount === 1 ? '' : 's'} for this week’s order (
+            {remainingRecipe.length} from recipes · {selectedStapleItems.length} staple
+            {selectedStapleItems.length === 1 ? '' : 's'})
           </p>
         </div>
 
@@ -259,60 +357,256 @@ export function GroceryListView({
       </div>
 
       <div className="grocery-layout">
-        <div className="grocery-aisles">
-          {groupedByAisle.map((group) => (
-            <div key={group.aisle} className="aisle-card">
-              <h2 className="aisle-title">{group.aisle}</h2>
-              <ul className="grocery-items">
-                {group.items.map((item) => {
-                  const qtyStr = formatQuantity(item.quantity);
-                  const unitStr = formatUnit(item.unit, item.quantity);
-                  const amountLabel = [qtyStr, unitStr].filter(Boolean).join(' ');
-
-                  return (
-                    <li key={item.id} className={`grocery-row ${item.checked ? 'checked' : ''}`}>
-                      <label className="grocery-check-label">
-                        <input
-                          type="checkbox"
-                          className="grocery-checkbox"
-                          checked={item.checked}
-                          onChange={() => onToggleChecked(item.id)}
-                        />
-                        <span className="grocery-item-text">
-                          <span className="grocery-item-main">
-                            {amountLabel && <span className="grocery-item-qty">{amountLabel}</span>}
-                            {item.name}
-                          </span>
-                          {item.sources.length > 0 && (
-                            <span className="grocery-item-source">{item.sources.join(', ')}</span>
-                          )}
-                        </span>
-                      </label>
-
-                      {item.custom && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={`Remove ${item.name}`}
-                          onClick={() => onRemoveExtraItem(item.id)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+        <div className="grocery-main-groups">
+          {/* Group 1: Recipe ingredients */}
+          <section className="list-group" aria-label="Recipe ingredients">
+            <div className="list-group-header">
+              <div>
+                <h2 className="list-group-title">Recipe ingredients</h2>
+                <p className="list-group-sub">
+                  {remainingRecipe.length} of {items.length} left from your planned meals
+                </p>
+              </div>
+              {items.length === 0 && (
+                <button type="button" className="btn btn-surface btn-sm" onClick={onGoToWeek}>
+                  Plan your week
+                </button>
+              )}
             </div>
-          ))}
+
+            {groupedByAisle.length > 0 ? (
+              <div className="grocery-aisles">
+                {groupedByAisle.map((group) => (
+                  <div key={group.aisle} className="aisle-card">
+                    <h3 className="aisle-title">{group.aisle}</h3>
+                    <ul className="grocery-items">
+                      {group.items.map((item) => {
+                        const qtyStr = formatQuantity(item.quantity);
+                        const unitStr = formatUnit(item.unit, item.quantity);
+                        const amountLabel = [qtyStr, unitStr].filter(Boolean).join(' ');
+
+                        return (
+                          <li
+                            key={item.id}
+                            className={`grocery-row ${item.checked ? 'checked' : ''}`}
+                          >
+                            <label className="grocery-check-label">
+                              <input
+                                type="checkbox"
+                                className="grocery-checkbox"
+                                checked={item.checked}
+                                onChange={() => onToggleChecked(item.id)}
+                              />
+                              <span className="grocery-item-text">
+                                <span className="grocery-item-main">
+                                  {amountLabel && (
+                                    <span className="grocery-item-qty">{amountLabel}</span>
+                                  )}
+                                  {item.name}
+                                </span>
+                                {item.sources.length > 0 && (
+                                  <span className="grocery-item-source">
+                                    {item.sources.join(', ')}
+                                  </span>
+                                )}
+                              </span>
+                            </label>
+
+                            {item.custom && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label={`Remove ${item.name}`}
+                                onClick={() => onRemoveExtraItem(item.id)}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="staples-empty-inline">
+                No meals planned for this week yet — add recipes in Week view and their ingredients
+                will gather here automatically.
+              </div>
+            )}
+          </section>
+
+          {/* Group 2: Weekly staples */}
+          <section className="list-group list-group-staples" aria-label="Weekly staples">
+            <div className="list-group-header">
+              <div>
+                <h2 className="list-group-title">
+                  <Sparkles size={16} aria-hidden="true" />
+                  Weekly staples
+                </h2>
+                <p className="list-group-sub">
+                  {proposedStaples.length > 0
+                    ? `${selectedStapleIds.size} of ${proposedStaples.length} selected · inferred from your regular purchases`
+                    : 'Regular groceries apart from recipes · learns from what you order'}
+                </p>
+              </div>
+
+              <div className="list-group-actions">
+                {proposedStaples.length > 0 && onResetStapleSelection && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onResetStapleSelection('due')}
+                    >
+                      Select due
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onResetStapleSelection('none')}
+                    >
+                      Clear
+                    </button>
+                  </>
+                )}
+                {onAddCustomStaple && (
+                  <button
+                    type="button"
+                    className="btn btn-surface btn-sm"
+                    onClick={() => setShowAddStapleForm((prev) => !prev)}
+                  >
+                    <Plus size={13} />
+                    Add staple
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showAddStapleForm && onAddCustomStaple && (
+              <div className="add-staple-drawer">
+                <form
+                  className="extra-item-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!newStapleInput.trim()) return;
+                    onAddCustomStaple(newStapleInput.trim());
+                    setNewStapleInput('');
+                    setShowAddStapleForm(false);
+                  }}
+                >
+                  <input
+                    type="text"
+                    className="field-input"
+                    value={newStapleInput}
+                    onChange={(e) => setNewStapleInput(e.target.value)}
+                    placeholder="e.g. Whole milk, Greek yogurt, Bananas, Bread…"
+                    aria-label="Add weekly staple"
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-sage btn-sm"
+                    disabled={!newStapleInput.trim()}
+                  >
+                    Add
+                  </button>
+                </form>
+
+                {stapleHistoryMatches.length > 0 && (
+                  <div className="sku-candidate-list">
+                    <div className="sku-picker-label">From your Walmart orders</div>
+                    {stapleHistoryMatches.map((item) => (
+                      <button
+                        key={item.walmartItemId}
+                        type="button"
+                        className="sku-candidate-btn"
+                        onClick={() => {
+                          onAddCustomStaple(item.productName, item.walmartItemId);
+                          setNewStapleInput('');
+                          setShowAddStapleForm(false);
+                        }}
+                      >
+                        <span className="sku-candidate-name">{item.productName}</span>
+                        <span className="sku-candidate-meta">Bought {item.purchaseCount}×</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {proposedStaples.length > 0 ? (
+              <div className="aisle-card staples-card">
+                {dueStaples.length > 0 ? (
+                  <ul className="grocery-items">{dueStaples.map(renderStapleRow)}</ul>
+                ) : (
+                  <p className="staples-all-stocked-note">
+                    All of your regular staples look stocked for this week — expand below if you’re
+                    running low early.
+                  </p>
+                )}
+
+                {stockedStaples.length > 0 && (
+                  <div className="staples-stocked-section">
+                    <button
+                      type="button"
+                      className="staples-stocked-toggle"
+                      aria-expanded={showStockedStaples}
+                      onClick={() => setShowStockedStaples((prev) => !prev)}
+                    >
+                      {showStockedStaples ? (
+                        <ChevronDown size={14} aria-hidden="true" />
+                      ) : (
+                        <ChevronRight size={14} aria-hidden="true" />
+                      )}
+                      {stockedStaples.length} other regular item
+                      {stockedStaples.length === 1 ? '' : 's'} (likely stocked)
+                    </button>
+
+                    {showStockedStaples && (
+                      <ul className="grocery-items" style={{ marginTop: '0.45rem' }}>
+                        {stockedStaples.map(renderStapleRow)}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="aisle-card staples-onboarding-card">
+                <p className="staples-onboarding-text">
+                  Sync your Walmart order history in <strong>Orders</strong> so Forager can infer
+                  the milk, yogurt, fruit, bread, and essentials you buy regularly — or tap a few
+                  staples to start teaching it now:
+                </p>
+                {onAddCustomStaple && (
+                  <div className="staples-quick-chips">
+                    {QUICK_STAPLE_SUGGESTIONS.map((label) => (
+                      <button
+                        key={label}
+                        type="button"
+                        className="transform-chip"
+                        onClick={() => onAddCustomStaple(label)}
+                      >
+                        + {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
         </div>
 
         <aside className="grocery-sidebar">
           <div className="walmart-panel">
             <h2>Walmart {modeLabel}</h2>
             <p>
-              {mappedCount} of {remaining.length} unchecked items matched
-              {historyMatchCount > 0 ? ` (${historyMatchCount} from your past orders)` : ''}.
+              {mappedCount} of {totalRemainingCount} items matched
+              {selectedStapleItems.length > 0
+                ? ` (${remainingRecipe.length} recipe + ${selectedStapleItems.length} staple${selectedStapleItems.length === 1 ? '' : 's'})`
+                : ''}
+              {historyMatchCount > 0 ? ` · ${historyMatchCount} from your orders` : ''}.
             </p>
             <button
               type="button"
@@ -323,7 +617,7 @@ export function GroceryListView({
                 setImportFeedback(null);
                 setShowWalmartModal(true);
               }}
-              disabled={remaining.length === 0}
+              disabled={totalRemainingCount === 0}
             >
               <ShoppingBag size={15} />
               Review &amp; add to Walmart Cart
@@ -478,6 +772,7 @@ export function GroceryListView({
                                 allDone[b.index] = true;
                               });
                               setSentBatches(allDone);
+                              onConfirmWeeklyOrder?.();
                             }
                           }}
                         >
@@ -507,9 +802,10 @@ export function GroceryListView({
                               rel="noreferrer"
                               className={`btn ${done ? 'btn-sage' : 'btn-mist'}`}
                               style={{ textDecoration: 'none' }}
-                              onClick={() =>
-                                setSentBatches((prev) => ({ ...prev, [batch.index]: true }))
-                              }
+                              onClick={() => {
+                                setSentBatches((prev) => ({ ...prev, [batch.index]: true }));
+                                if (batch.index === 0) onConfirmWeeklyOrder?.();
+                              }}
                             >
                               {done ? <Check size={14} /> : <ShoppingBag size={14} />}
                               {label}
@@ -525,6 +821,7 @@ export function GroceryListView({
                     {walmartLines.map((line) => {
                       const isEditing = editingLinkId === line.groceryId;
                       const isPreferred = Boolean(preferredSkus[line.ingredientKey]);
+                      const isStapleLine = line.groceryId.startsWith('staple-');
                       const query = customLinkInput.trim();
                       const queryLooksLikeIdOrUrl = Boolean(extractWalmartItemId(query));
                       const skuCandidates = isEditing
@@ -555,7 +852,7 @@ export function GroceryListView({
                             <div className="cart-line-info">
                               <div className="cart-line-product">{line.productName}</div>
                               <div className="cart-line-need">
-                                Need {line.neededLabel}
+                                {isStapleLine ? 'Weekly staple' : `Need ${line.neededLabel}`}
                                 {line.walmartItemId ? ` · ${line.packageLabel}` : ' · not yet linked'}
                                 {line.matchSource === 'linked' && (
                                   <span className="history-whisper">

@@ -27,6 +27,15 @@ import {
   suggestSerendipitousRecipe,
 } from './domain/mealPlanner';
 import { groupRecipesByProtein } from './domain/proteinClassifier';
+import {
+  addCustomStaple,
+  muteStaple,
+  proposeWeeklyStaples,
+  recordConfirmedOrderStaples,
+  recordStapleToggle,
+  type ProposedStaple,
+  type StaplesLearningMap,
+} from './domain/staplesEngine';
 import type { WalmartFulfillment } from './domain/walmartCart';
 import {
   mergeSyncedPurchaseHistory,
@@ -67,6 +76,8 @@ const STORAGE_KEYS = {
   extras: 'forager.extras.v1',
   walmartIds: 'forager.walmartIds.v1',
   preferredSkus: 'forager.preferredSkus.v1',
+  staplesLearning: 'forager.staplesLearning.v1',
+  stapleSelections: 'forager.stapleSelections.v1',
   walmartHistory: 'forager.walmartHistory.v1',
   walmartLastSyncAt: 'forager.walmartLastSyncAt.v1',
   fulfillment: 'forager.walmartFulfillment.v1',
@@ -109,6 +120,12 @@ export default function App() {
   const [preferredSkus, setPreferredSkus] = useState<Record<string, string>>(() =>
     loadFromStorage(STORAGE_KEYS.preferredSkus, {}),
   );
+  const [staplesLearning, setStaplesLearning] = useState<StaplesLearningMap>(() =>
+    loadFromStorage(STORAGE_KEYS.staplesLearning, {}),
+  );
+  const [stapleSelectionOverrides, setStapleSelectionOverrides] = useState<
+    Record<string, boolean>
+  >(() => loadFromStorage(STORAGE_KEYS.stapleSelections, {}));
   const [walmartHistory, setWalmartHistory] = useState<WalmartPurchaseItem[]>(() =>
     loadFromStorage(STORAGE_KEYS.walmartHistory, [], 'meadow.walmartHistory.v1'),
   );
@@ -142,6 +159,7 @@ export default function App() {
     extraItems,
     walmartItemIds,
     preferredSkus,
+    staplesLearning,
     walmartHistory,
     walmartFulfillment,
     walmartStoreId,
@@ -156,6 +174,7 @@ export default function App() {
       extraItems,
       walmartItemIds,
       preferredSkus,
+      staplesLearning,
       walmartHistory,
       walmartFulfillment,
       walmartStoreId,
@@ -168,6 +187,7 @@ export default function App() {
     extraItems,
     walmartItemIds,
     preferredSkus,
+    staplesLearning,
     walmartHistory,
     walmartFulfillment,
     walmartStoreId,
@@ -183,6 +203,11 @@ export default function App() {
   useEffect(() => saveToStorage(STORAGE_KEYS.extras, extraItems), [extraItems]);
   useEffect(() => saveToStorage(STORAGE_KEYS.walmartIds, walmartItemIds), [walmartItemIds]);
   useEffect(() => saveToStorage(STORAGE_KEYS.preferredSkus, preferredSkus), [preferredSkus]);
+  useEffect(() => saveToStorage(STORAGE_KEYS.staplesLearning, staplesLearning), [staplesLearning]);
+  useEffect(
+    () => saveToStorage(STORAGE_KEYS.stapleSelections, stapleSelectionOverrides),
+    [stapleSelectionOverrides],
+  );
   useEffect(() => saveToStorage(STORAGE_KEYS.walmartHistory, walmartHistory), [walmartHistory]);
   useEffect(
     () => saveToStorage(STORAGE_KEYS.walmartLastSyncAt, lastWalmartSyncAt),
@@ -239,6 +264,7 @@ export default function App() {
       setExtraItems(next.extraItems || []);
       setWalmartItemIds(next.walmartItemIds || {});
       setPreferredSkus(next.preferredSkus || {});
+      setStaplesLearning(next.staplesLearning || {});
       setWalmartHistory(next.walmartHistory || []);
       setWalmartFulfillment(next.walmartFulfillment || 'pickup');
       setWalmartStoreId(next.walmartStoreId || '');
@@ -294,6 +320,7 @@ export default function App() {
     extraItems,
     walmartItemIds,
     preferredSkus,
+    staplesLearning,
     walmartHistory,
     walmartFulfillment,
     walmartStoreId,
@@ -341,9 +368,28 @@ export default function App() {
     return [...aggregated, ...extrasWithState];
   }, [plan, recipes, checkedMap, extraItems, walmartItemIds]);
 
+  const proposedStaples = useMemo(
+    () =>
+      proposeWeeklyStaples({
+        purchaseHistory: walmartHistory,
+        recipeGroceryItems: groceryItems,
+        learning: staplesLearning,
+      }),
+    [walmartHistory, groceryItems, staplesLearning],
+  );
+
+  const selectedStapleIds = useMemo(() => {
+    const next = new Set<string>();
+    for (const staple of proposedStaples) {
+      const isSelected = stapleSelectionOverrides[staple.id] ?? staple.recommendedSelected;
+      if (isSelected) next.add(staple.id);
+    }
+    return next;
+  }, [proposedStaples, stapleSelectionOverrides]);
+
   const remainingGroceryCount = useMemo(
-    () => groceryItems.filter((item) => !item.checked).length,
-    [groceryItems],
+    () => groceryItems.filter((item) => !item.checked).length + selectedStapleIds.size,
+    [groceryItems, selectedStapleIds],
   );
 
   const filteredRecipes = useMemo(() => {
@@ -888,6 +934,8 @@ export default function App() {
         {view === 'list' && (
           <GroceryListView
             items={groceryItems}
+            proposedStaples={proposedStaples}
+            selectedStapleIds={selectedStapleIds}
             fulfillment={walmartFulfillment}
             storeId={walmartStoreId}
             purchaseHistory={walmartHistory}
@@ -906,6 +954,39 @@ export default function App() {
             onSetWalmartItemId={handleSetWalmartItemId}
             onSetPreferredSku={handleSetPreferredSku}
             onRemovePreferredSku={handleRemovePreferredSku}
+            onToggleStaple={(staple: ProposedStaple, nextSelected: boolean) => {
+              setStapleSelectionOverrides((prev) => ({ ...prev, [staple.id]: nextSelected }));
+              setStaplesLearning((prev) => recordStapleToggle(prev, staple, nextSelected));
+            }}
+            onMuteStaple={(staple: ProposedStaple) => {
+              setStaplesLearning((prev) => muteStaple(prev, staple));
+              setStapleSelectionOverrides((prev) => {
+                const next = { ...prev };
+                delete next[staple.id];
+                return next;
+              });
+              showToast(`Removed "${staple.name}" from weekly staples`);
+            }}
+            onAddCustomStaple={(name: string, walmartItemId?: string) => {
+              const res = addCustomStaple(staplesLearning, name, { walmartItemId });
+              setStaplesLearning(res.learning);
+              setStapleSelectionOverrides((prev) => ({ ...prev, [res.stapleId]: true }));
+              showToast(`Added "${name}" to your weekly staples`);
+            }}
+            onResetStapleSelection={(mode: 'due' | 'none') => {
+              if (mode === 'due') {
+                setStapleSelectionOverrides({});
+              } else {
+                const allFalse: Record<string, boolean> = {};
+                for (const s of proposedStaples) allFalse[s.id] = false;
+                setStapleSelectionOverrides(allFalse);
+              }
+            }}
+            onConfirmWeeklyOrder={() => {
+              setStaplesLearning((prev) =>
+                recordConfirmedOrderStaples(prev, proposedStaples, selectedStapleIds),
+              );
+            }}
             onOpenOrders={() => setView('orders')}
             onGoToWeek={() => setView('week')}
           />
