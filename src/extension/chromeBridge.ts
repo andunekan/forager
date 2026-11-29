@@ -1,6 +1,8 @@
 import { parseRecipeFromHtml } from '../domain/importers';
 import {
+  mergePurchaseHistory,
   parseWalmartOrdersHtml,
+  parseWalmartOrdersPageSinglePass,
   type WalmartPurchaseItem,
 } from '../domain/walmartOrderHistory';
 import type { Recipe } from '../types/recipe';
@@ -18,18 +20,36 @@ interface ChromeApi {
   runtime?: {
     id?: string;
     getURL?: (path: string) => string;
+    onMessage?: {
+      addListener: (fn: (message: unknown) => void) => void;
+      removeListener: (fn: (message: unknown) => void) => void;
+    };
+  };
+  storage?: {
+    local?: {
+      get: (keys: string[]) => Promise<Record<string, unknown>>;
+      remove: (keys: string[]) => Promise<void>;
+    };
   };
   tabs?: {
-    query: (queryInfo: { active: boolean; currentWindow: boolean }) => Promise<ChromeTab[]>;
+    query: (queryInfo: {
+      active?: boolean;
+      currentWindow?: boolean;
+      url?: string;
+    }) => Promise<ChromeTab[]>;
     create: (createProperties: { url: string; active?: boolean }) => Promise<ChromeTab>;
   };
   scripting?: {
-    executeScript: <T>(injection: {
+    executeScript: <T, A extends unknown[] = []>(injection: {
       target: { tabId: number };
-      func: () => T;
+      func: (...args: A) => T | Promise<T>;
+      args?: A;
     }) => Promise<Array<ChromeExecuteResult<T>>>;
   };
 }
+
+export const PENDING_WALMART_SYNC_KEY = 'forager.pendingWalmartSync';
+export const WALMART_AUTO_SYNC_MESSAGE = 'FORAGER_WALMART_AUTO_SYNC';
 
 function getChromeApi(): ChromeApi | undefined {
   return (globalThis as unknown as { chrome?: ChromeApi }).chrome;
@@ -44,6 +64,16 @@ export async function openExtensionFullTab(): Promise<void> {
   const api = getChromeApi();
   if (!api?.tabs || !api?.runtime?.getURL) return;
   await api.tabs.create({ url: api.runtime.getURL('index.html'), active: true });
+}
+
+export async function openWalmartOrdersTab(): Promise<void> {
+  const api = getChromeApi();
+  const url = 'https://www.walmart.com/orders';
+  if (api?.tabs?.create) {
+    await api.tabs.create({ url, active: true });
+  } else if (typeof window !== 'undefined') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
 }
 
 export async function importRecipeFromActiveTab(): Promise<{
@@ -133,6 +163,211 @@ export async function syncWalmartOrdersFromActiveTab(): Promise<{
       error: 'Could not access the active Walmart tab. Make sure you are on walmart.com/orders.',
     };
   }
+}
+
+export interface FullWalmartSyncResult {
+  items: WalmartPurchaseItem[];
+  pagesScanned: number;
+  stoppedByVerification: boolean;
+  error?: string;
+}
+
+/**
+ * Reads the user's open walmart.com tab (Purchase History or My Items) AND
+ * fetches recent individual order pages + /my-items using their existing
+ * authenticated browser session. Stops immediately if Walmart presents any
+ * human-verification or CAPTCHA gate.
+ */
+export async function syncFullWalmartOrderHistory(options?: {
+  maxOrders?: number;
+}): Promise<FullWalmartSyncResult> {
+  const api = getChromeApi();
+  if (!api?.tabs || !api?.scripting) {
+    return {
+      items: [],
+      pagesScanned: 0,
+      stoppedByVerification: false,
+      error: 'Open Forager as a browser extension to scan your Walmart order history.',
+    };
+  }
+
+  const maxOrders = Math.max(1, Math.min(20, options?.maxOrders ?? 12));
+
+  try {
+    const activeTabs = await api.tabs.query({ active: true, currentWindow: true });
+    let targetTab = activeTabs.find(
+      (t) => t.id && t.url && /https?:\/\/(?:www\.)?walmart\.com/i.test(t.url),
+    );
+
+    if (!targetTab) {
+      const walmartTabs = await api.tabs.query({ url: 'https://www.walmart.com/*' });
+      targetTab = walmartTabs.find((t) => t.id && /\/(orders|my-items)/i.test(t.url || '')) ?? walmartTabs[0];
+    }
+
+    if (!targetTab?.id) {
+      return {
+        items: [],
+        pagesScanned: 0,
+        stoppedByVerification: false,
+        error: 'Open walmart.com/orders first, sign in to Walmart, then click Scan my Walmart history.',
+      };
+    }
+
+    const results = await api.scripting.executeScript({
+      target: { tabId: targetTab.id },
+      args: [maxOrders],
+      func: async (orderLimit: number) => {
+        const currentHtml = document.documentElement.outerHTML;
+        const pagesHtml: string[] = [currentHtml];
+        let stoppedByVerification = false;
+
+        const isVerificationGate = (html: string, url: string) =>
+          /\/blocked|robot\s+or\s+human|verify\s+you\s+are\s+human|perimeterx|px-captcha/i.test(
+            `${url}\n${html.slice(0, 6000)}`,
+          );
+
+        if (isVerificationGate(currentHtml, window.location.href)) {
+          return { pagesHtml: [], stoppedByVerification: true };
+        }
+
+        // Collect recent order detail paths visible on the page
+        const orderPaths = new Set<string>();
+        document.querySelectorAll('a[href*="/orders/"]').forEach((a) => {
+          const href = a.getAttribute('href') || '';
+          const m = href.match(/\/orders\/(\d{10,22})/);
+          if (m) orderPaths.add(`/orders/${m[1]}`);
+        });
+
+        const nextData = document.getElementById('__NEXT_DATA__')?.textContent || '';
+        const idRe = /"(?:orderId|displayId|groupId)"\s*:\s*"(\d{10,22})"/g;
+        let idMatch: RegExpExecArray | null;
+        while ((idMatch = idRe.exec(nextData)) !== null) {
+          orderPaths.add(`/orders/${idMatch[1]}`);
+        }
+
+        // Fetch Buy It Again (/my-items) + recent individual order detail pages
+        const targets: string[] = [];
+        if (!window.location.pathname.startsWith('/my-items')) {
+          targets.push('/my-items');
+        }
+        for (const path of Array.from(orderPaths).slice(0, orderLimit)) {
+          if (path !== window.location.pathname) {
+            targets.push(path);
+          }
+        }
+
+        for (const path of targets) {
+          try {
+            const resp = await fetch(path, {
+              credentials: 'include',
+              headers: { Accept: 'text/html,application/xhtml+xml' },
+            });
+            if (resp.status === 403 || resp.status === 429) {
+              stoppedByVerification = true;
+              break;
+            }
+            if (!resp.ok) continue;
+            const html = await resp.text();
+            if (isVerificationGate(html, resp.url)) {
+              stoppedByVerification = true;
+              break;
+            }
+            if (html.length > 500) {
+              pagesHtml.push(html);
+            }
+          } catch {
+            // Stop gracefully on network interruption
+            break;
+          }
+        }
+
+        return { pagesHtml, stoppedByVerification };
+      },
+    });
+
+    const payload = results[0]?.result;
+    if (!payload) {
+      return {
+        items: [],
+        pagesScanned: 0,
+        stoppedByVerification: false,
+        error: 'Could not read your Walmart tab. Make sure you are signed in on walmart.com/orders.',
+      };
+    }
+
+    let merged: WalmartPurchaseItem[] = [];
+    for (const html of payload.pagesHtml) {
+      const pageItems = parseWalmartOrdersPageSinglePass(html);
+      merged = mergePurchaseHistory(merged, pageItems);
+    }
+
+    if (merged.length === 0) {
+      return {
+        items: [],
+        pagesScanned: payload.pagesHtml.length,
+        stoppedByVerification: payload.stoppedByVerification,
+        error: payload.stoppedByVerification
+          ? 'Walmart asked for human verification — complete it in your Walmart tab, scroll your orders, and scan again.'
+          : 'No purchased items found yet — scroll your Walmart orders or open an order and try again.',
+      };
+    }
+
+    return {
+      items: merged,
+      pagesScanned: payload.pagesHtml.length,
+      stoppedByVerification: payload.stoppedByVerification,
+    };
+  } catch {
+    return {
+      items: [],
+      pagesScanned: 0,
+      stoppedByVerification: false,
+      error: 'Could not access your Walmart tab. Open walmart.com/orders and try again.',
+    };
+  }
+}
+
+/**
+ * Subscribes to passive Walmart order captures sent by `walmartObserver.js`
+ * while the user scrolls through walmart.com/orders or walmart.com/my-items,
+ * and drains any items captured while the Side Panel was closed.
+ */
+export function subscribeAutoSyncedWalmartOrders(
+  onItems: (items: WalmartPurchaseItem[]) => void,
+): () => void {
+  const api = getChromeApi();
+  if (!api?.runtime?.id) return () => {};
+
+  // 1. Drain any pending captures saved while the Side Panel was closed
+  if (api.storage?.local?.get) {
+    void api.storage.local
+      .get([PENDING_WALMART_SYNC_KEY])
+      .then((data) => {
+        const pending = data[PENDING_WALMART_SYNC_KEY];
+        if (Array.isArray(pending) && pending.length > 0) {
+          onItems(pending as WalmartPurchaseItem[]);
+          void api.storage?.local?.remove([PENDING_WALMART_SYNC_KEY]);
+        }
+      })
+      .catch(() => {
+        // Ignore storage read errors
+      });
+  }
+
+  // 2. Listen for live captures as the user browses Walmart orders
+  const listener = (message: unknown) => {
+    if (!message || typeof message !== 'object') return;
+    const msg = message as { type?: string; items?: WalmartPurchaseItem[] };
+    if (msg.type === WALMART_AUTO_SYNC_MESSAGE && Array.isArray(msg.items) && msg.items.length > 0) {
+      onItems(msg.items);
+      void api.storage?.local?.remove([PENDING_WALMART_SYNC_KEY]).catch(() => {});
+    }
+  };
+
+  api.runtime.onMessage?.addListener(listener);
+  return () => {
+    api.runtime?.onMessage?.removeListener(listener);
+  };
 }
 
 export async function openWalmartCartBatchesInChrome(

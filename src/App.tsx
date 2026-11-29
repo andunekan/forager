@@ -29,9 +29,14 @@ import { groupRecipesByProtein } from './domain/proteinClassifier';
 import type { WalmartFulfillment } from './domain/walmartCart';
 import {
   mergePurchaseHistory,
+  normalizeIngredientSkuKey,
   type WalmartPurchaseItem,
 } from './domain/walmartOrderHistory';
-import { isChromeExtension, openExtensionFullTab } from './extension/chromeBridge';
+import {
+  isChromeExtension,
+  openExtensionFullTab,
+  subscribeAutoSyncedWalmartOrders,
+} from './extension/chromeBridge';
 import {
   loadCloudState,
   mergeLocalAndCloudState,
@@ -57,6 +62,7 @@ const STORAGE_KEYS = {
   checked: 'forager.checked.v1',
   extras: 'forager.extras.v1',
   walmartIds: 'forager.walmartIds.v1',
+  preferredSkus: 'forager.preferredSkus.v1',
   walmartHistory: 'forager.walmartHistory.v1',
   fulfillment: 'forager.walmartFulfillment.v1',
   storeId: 'forager.walmartStoreId.v1',
@@ -95,6 +101,9 @@ export default function App() {
   const [walmartItemIds, setWalmartItemIds] = useState<Record<string, string>>(() =>
     loadFromStorage(STORAGE_KEYS.walmartIds, {}, 'meadow.walmartIds.v1'),
   );
+  const [preferredSkus, setPreferredSkus] = useState<Record<string, string>>(() =>
+    loadFromStorage(STORAGE_KEYS.preferredSkus, {}),
+  );
   const [walmartHistory, setWalmartHistory] = useState<WalmartPurchaseItem[]>(() =>
     loadFromStorage(STORAGE_KEYS.walmartHistory, [], 'meadow.walmartHistory.v1'),
   );
@@ -123,6 +132,7 @@ export default function App() {
     checkedMap,
     extraItems,
     walmartItemIds,
+    preferredSkus,
     walmartHistory,
     walmartFulfillment,
     walmartStoreId,
@@ -136,6 +146,7 @@ export default function App() {
       checkedMap,
       extraItems,
       walmartItemIds,
+      preferredSkus,
       walmartHistory,
       walmartFulfillment,
       walmartStoreId,
@@ -147,6 +158,7 @@ export default function App() {
     checkedMap,
     extraItems,
     walmartItemIds,
+    preferredSkus,
     walmartHistory,
     walmartFulfillment,
     walmartStoreId,
@@ -161,9 +173,25 @@ export default function App() {
   useEffect(() => saveToStorage(STORAGE_KEYS.checked, checkedMap), [checkedMap]);
   useEffect(() => saveToStorage(STORAGE_KEYS.extras, extraItems), [extraItems]);
   useEffect(() => saveToStorage(STORAGE_KEYS.walmartIds, walmartItemIds), [walmartItemIds]);
+  useEffect(() => saveToStorage(STORAGE_KEYS.preferredSkus, preferredSkus), [preferredSkus]);
   useEffect(() => saveToStorage(STORAGE_KEYS.walmartHistory, walmartHistory), [walmartHistory]);
   useEffect(() => saveToStorage(STORAGE_KEYS.fulfillment, walmartFulfillment), [walmartFulfillment]);
   useEffect(() => saveToStorage(STORAGE_KEYS.storeId, walmartStoreId), [walmartStoreId]);
+
+  // Automatically merge Walmart order items captured while browsing walmart.com/orders in the extension
+  useEffect(() => {
+    if (!isChromeExtension()) return;
+    return subscribeAutoSyncedWalmartOrders((incoming) => {
+      if (incoming.length === 0) return;
+      setWalmartHistory((prev) => mergePurchaseHistory(prev, incoming));
+      setToast(
+        `Synced ${incoming.length} Walmart item${incoming.length === 1 ? '' : 's'} from your order history`,
+      );
+      window.setTimeout(() => {
+        setToast((current) => (current?.startsWith('Synced ') ? null : current));
+      }, 2800);
+    });
+  }, []);
 
   // Subscribe to Firebase Auth state
   useEffect(() => {
@@ -189,6 +217,7 @@ export default function App() {
       setCheckedMap(next.checkedMap || {});
       setExtraItems(next.extraItems || []);
       setWalmartItemIds(next.walmartItemIds || {});
+      setPreferredSkus(next.preferredSkus || {});
       setWalmartHistory(next.walmartHistory || []);
       setWalmartFulfillment(next.walmartFulfillment || 'pickup');
       setWalmartStoreId(next.walmartStoreId || '');
@@ -243,6 +272,7 @@ export default function App() {
     checkedMap,
     extraItems,
     walmartItemIds,
+    preferredSkus,
     walmartHistory,
     walmartFulfillment,
     walmartStoreId,
@@ -424,6 +454,30 @@ export default function App() {
   const handleSetWalmartItemId = (groceryId: string, itemId: string) => {
     setWalmartItemIds((prev) => ({ ...prev, [groceryId]: itemId }));
     showToast('Linked Walmart product');
+  };
+
+  const handleSetPreferredSku = (ingredientName: string, itemId: string, groceryId?: string) => {
+    const key = normalizeIngredientSkuKey(ingredientName);
+    if (key) {
+      setPreferredSkus((prev) => ({ ...prev, [key]: itemId }));
+    }
+    if (groceryId) {
+      setWalmartItemIds((prev) => {
+        const next = { ...prev };
+        delete next[groceryId];
+        return next;
+      });
+    }
+    showToast(`Saved preferred Walmart SKU for "${key || ingredientName}"`);
+  };
+
+  const handleRemovePreferredSku = (ingredientKey: string) => {
+    setPreferredSkus((prev) => {
+      const next = { ...prev };
+      delete next[ingredientKey];
+      return next;
+    });
+    showToast('Removed preferred SKU preference');
   };
 
   const handleImportWalmartHistory = (incoming: WalmartPurchaseItem[]) => {
@@ -756,6 +810,10 @@ export default function App() {
             fulfillment={walmartFulfillment}
             storeId={walmartStoreId}
             purchaseHistory={walmartHistory}
+            preferredSkus={preferredSkus}
+            firebaseEnabled={firebaseEnabled}
+            firebaseUser={firebaseUser}
+            onSignInWithGoogle={handleGoogleSignIn}
             onFulfillmentChange={setWalmartFulfillment}
             onStoreIdChange={setWalmartStoreId}
             onImportHistory={handleImportWalmartHistory}
@@ -765,6 +823,8 @@ export default function App() {
             onAddExtraItem={handleAddExtraItem}
             onRemoveExtraItem={handleRemoveExtraItem}
             onSetWalmartItemId={handleSetWalmartItemId}
+            onSetPreferredSku={handleSetPreferredSku}
+            onRemovePreferredSku={handleRemovePreferredSku}
             onGoToWeek={() => setView('week')}
           />
         )}

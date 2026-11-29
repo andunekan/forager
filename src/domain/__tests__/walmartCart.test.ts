@@ -135,4 +135,43 @@ describe('walmartCart', () => {
     expect(extractWalmartItemId('10450114')).toBe('10450114');
     expect(extractWalmartItemId('invalid')).toBeNull();
   });
+
+  it('applies persistent ingredient-to-preferred-SKU mappings across future grocery lists', () => {
+    const personalHistory = [
+      {
+        walmartItemId: '17777211',
+        productName: 'Kerrygold Pure Irish Unsalted Butter, 8 oz',
+        purchaseCount: 4,
+      },
+      {
+        walmartItemId: '10450114',
+        productName: 'Great Value Unsalted Butter, 16 oz',
+        purchaseCount: 9,
+      },
+    ];
+
+    const preferredSkus = {
+      'unsalted butter': '17777211',
+    };
+
+    const futureWeekItem: GroceryItem = {
+      id: 'brand-new-week-id',
+      name: 'unsalted butter, softened',
+      quantity: 4,
+      unit: 'tbsp',
+      aisle: 'Dairy & Eggs',
+      checked: false,
+      sources: ['New Recipe'],
+    };
+
+    const matched = matchWalmartProducts(
+      [futureWeekItem],
+      'pickup',
+      personalHistory,
+      preferredSkus,
+    );
+    expect(matched[0].walmartItemId).toBe('17777211');
+    expect(matched[0].productName).toContain('Kerrygold');
+    expect(matched[0].matchSource).toBe('linked');
+  });
 });

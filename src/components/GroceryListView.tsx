@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   Bookmark,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   ExternalLink,
@@ -23,6 +24,7 @@ import {
   type WalmartFulfillment,
 } from '../domain/walmartCart';
 import {
+  findPreferredSkuCandidates,
   parseWalmartOrdersCsv,
   parseWalmartOrdersHtml,
   parseWalmartOrdersJson,
@@ -36,8 +38,10 @@ import {
 import {
   isChromeExtension,
   openWalmartCartBatchesInChrome,
-  syncWalmartOrdersFromActiveTab,
+  openWalmartOrdersTab,
+  syncFullWalmartOrderHistory,
 } from '../extension/chromeBridge';
+import type { FirebaseUserSummary } from '../firebase/firebaseClient';
 import type { GroceryItem } from '../types/recipe';
 
 interface GroceryListViewProps {
@@ -45,6 +49,10 @@ interface GroceryListViewProps {
   fulfillment: WalmartFulfillment;
   storeId: string;
   purchaseHistory: WalmartPurchaseItem[];
+  preferredSkus?: Record<string, string>;
+  firebaseEnabled?: boolean;
+  firebaseUser?: FirebaseUserSummary | null;
+  onSignInWithGoogle?: () => Promise<void>;
   onFulfillmentChange: (mode: WalmartFulfillment) => void;
   onStoreIdChange: (storeId: string) => void;
   onImportHistory: (items: WalmartPurchaseItem[]) => void;
@@ -54,6 +62,8 @@ interface GroceryListViewProps {
   onAddExtraItem: (rawText: string) => void;
   onRemoveExtraItem: (id: string) => void;
   onSetWalmartItemId: (groceryId: string, itemId: string) => void;
+  onSetPreferredSku?: (ingredientName: string, itemId: string, groceryId?: string) => void;
+  onRemovePreferredSku?: (ingredientKey: string) => void;
   onGoToWeek: () => void;
 }
 
@@ -76,6 +86,10 @@ export function GroceryListView({
   fulfillment,
   storeId,
   purchaseHistory,
+  preferredSkus = {},
+  firebaseEnabled = false,
+  firebaseUser = null,
+  onSignInWithGoogle,
   onFulfillmentChange,
   onStoreIdChange,
   onImportHistory,
@@ -85,6 +99,8 @@ export function GroceryListView({
   onAddExtraItem,
   onRemoveExtraItem,
   onSetWalmartItemId,
+  onSetPreferredSku,
+  onRemovePreferredSku,
   onGoToWeek,
 }: GroceryListViewProps) {
   const [extraInput, setExtraInput] = useState('');
@@ -98,10 +114,16 @@ export function GroceryListView({
   const [sentBatches, setSentBatches] = useState<Record<number, boolean>>({});
   const [orderPaste, setOrderPaste] = useState('');
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
+  const [syncingHistory, setSyncingHistory] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
 
   const remaining = items.filter((i) => !i.checked);
-  const walmartLines = matchWalmartProducts(items, fulfillment, purchaseHistory).map((line) => ({
+  const walmartLines = matchWalmartProducts(
+    items,
+    fulfillment,
+    purchaseHistory,
+    preferredSkus,
+  ).map((line) => ({
     ...line,
     packageQuantity: qtyOverrides[line.groceryId] ?? line.packageQuantity,
   }));
@@ -110,9 +132,12 @@ export function GroceryListView({
   const mappedCount = walmartLines.filter(
     (l) => Boolean(l.walmartItemId) && l.packageQuantity > 0,
   ).length;
-  const historyMatchCount = walmartLines.filter((l) => l.matchSource === 'history').length;
+  const historyMatchCount = walmartLines.filter(
+    (l) => l.matchSource === 'history' || l.matchSource === 'linked',
+  ).length;
   const unmappedCount = walmartLines.length - mappedCount;
   const modeLabel = fulfillment === 'delivery' ? 'Delivery' : 'Pickup';
+  const preferredEntries = Object.entries(preferredSkus);
 
   const groupedByAisle = AISLE_ORDER.map((aisle) => ({
     aisle,
@@ -483,112 +508,212 @@ export function GroceryListView({
                   )}
 
                   <div className="cart-lines">
-                    {walmartLines.map((line) => (
-                      <div
-                        key={line.groceryId}
-                        className="cart-line"
-                        style={{ flexDirection: 'column', alignItems: 'stretch' }}
-                      >
+                    {walmartLines.map((line) => {
+                      const isEditing = editingLinkId === line.groceryId;
+                      const isPreferred = Boolean(preferredSkus[line.ingredientKey]);
+                      const query = customLinkInput.trim();
+                      const queryLooksLikeIdOrUrl = Boolean(extractWalmartItemId(query));
+                      const skuCandidates = isEditing
+                        ? query && !queryLooksLikeIdOrUrl
+                          ? [...purchaseHistory]
+                              .filter((item) =>
+                                item.productName.toLowerCase().includes(query.toLowerCase()),
+                              )
+                              .sort((a, b) => b.purchaseCount - a.purchaseCount)
+                              .slice(0, 6)
+                          : findPreferredSkuCandidates(line.groceryName, purchaseHistory, 5)
+                        : [];
+
+                      return (
                         <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '0.75rem',
-                          }}
+                          key={line.groceryId}
+                          className="cart-line"
+                          style={{ flexDirection: 'column', alignItems: 'stretch' }}
                         >
-                          <div className="cart-line-info">
-                            <div className="cart-line-product">{line.productName}</div>
-                            <div className="cart-line-need">
-                              Need {line.neededLabel}
-                              {line.walmartItemId ? ` · ${line.packageLabel}` : ' · not yet linked'}
-                              {line.matchSource === 'history' && (
-                                <span className="history-whisper"> · from your orders</span>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '0.75rem',
+                            }}
+                          >
+                            <div className="cart-line-info">
+                              <div className="cart-line-product">{line.productName}</div>
+                              <div className="cart-line-need">
+                                Need {line.neededLabel}
+                                {line.walmartItemId ? ` · ${line.packageLabel}` : ' · not yet linked'}
+                                {line.matchSource === 'linked' && (
+                                  <span className="history-whisper">
+                                    {isPreferred ? ' · preferred SKU' : ' · linked SKU'}
+                                  </span>
+                                )}
+                                {line.matchSource === 'history' && (
+                                  <span className="history-whisper">
+                                    {' '}
+                                    · from your orders
+                                    {line.purchaseCount && line.purchaseCount > 1
+                                      ? ` (${line.purchaseCount}×)`
+                                      : ''}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="cart-line-actions">
+                              {line.walmartItemId && (
+                                <div className="servings-stepper" aria-label="Package quantity">
+                                  <button
+                                    type="button"
+                                    aria-label={`Decrease quantity for ${line.groceryName}`}
+                                    onClick={() =>
+                                      setQtyOverrides((prev) => ({
+                                        ...prev,
+                                        [line.groceryId]: Math.max(0, line.packageQuantity - 1),
+                                      }))
+                                    }
+                                  >
+                                    <Minus size={11} />
+                                  </button>
+                                  <span>{line.packageQuantity}</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Increase quantity for ${line.groceryName}`}
+                                    onClick={() =>
+                                      setQtyOverrides((prev) => ({
+                                        ...prev,
+                                        [line.groceryId]: line.packageQuantity + 1,
+                                      }))
+                                    }
+                                  >
+                                    <Plus size={11} />
+                                  </button>
+                                </div>
                               )}
+
+                              <a
+                                href={line.searchUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-link"
+                              >
+                                {line.walmartItemId ? 'Swap ↗' : `Find for ${modeLabel} ↗`}
+                              </a>
+
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                aria-label={`Pick Walmart SKU for ${line.groceryName}`}
+                                onClick={() => {
+                                  setEditingLinkId(isEditing ? null : line.groceryId);
+                                  setCustomLinkInput('');
+                                }}
+                              >
+                                Pick SKU
+                              </button>
                             </div>
                           </div>
 
-                          <div className="cart-line-actions">
-                            {line.walmartItemId && (
-                              <div className="servings-stepper" aria-label="Package quantity">
-                                <button
-                                  type="button"
-                                  aria-label={`Decrease quantity for ${line.groceryName}`}
-                                  onClick={() =>
-                                    setQtyOverrides((prev) => ({
-                                      ...prev,
-                                      [line.groceryId]: Math.max(0, line.packageQuantity - 1),
-                                    }))
-                                  }
-                                >
-                                  <Minus size={11} />
-                                </button>
-                                <span>{line.packageQuantity}</span>
-                                <button
-                                  type="button"
-                                  aria-label={`Increase quantity for ${line.groceryName}`}
-                                  onClick={() =>
-                                    setQtyOverrides((prev) => ({
-                                      ...prev,
-                                      [line.groceryId]: line.packageQuantity + 1,
-                                    }))
-                                  }
-                                >
-                                  <Plus size={11} />
-                                </button>
-                              </div>
-                            )}
+                          {isEditing && (
+                            <div className="sku-picker-drawer">
+                              {skuCandidates.length > 0 && (
+                                <div className="sku-candidate-list">
+                                  <div className="sku-picker-label">
+                                    {query && !queryLooksLikeIdOrUrl
+                                      ? 'Matching items from your Walmart orders'
+                                      : 'Suggested from your Walmart orders'}
+                                  </div>
+                                  {skuCandidates.map((candidate) => {
+                                    const active = candidate.walmartItemId === line.walmartItemId;
+                                    return (
+                                      <button
+                                        key={candidate.walmartItemId}
+                                        type="button"
+                                        className={`sku-candidate-btn ${active ? 'active' : ''}`}
+                                        onClick={() => {
+                                          if (onSetPreferredSku) {
+                                            onSetPreferredSku(
+                                              line.groceryName,
+                                              candidate.walmartItemId,
+                                              line.groceryId,
+                                            );
+                                          } else {
+                                            onSetWalmartItemId(
+                                              line.groceryId,
+                                              candidate.walmartItemId,
+                                            );
+                                          }
+                                          setEditingLinkId(null);
+                                          setCustomLinkInput('');
+                                        }}
+                                      >
+                                        <span className="sku-candidate-name">
+                                          {candidate.productName}
+                                        </span>
+                                        <span className="sku-candidate-meta">
+                                          #{candidate.walmartItemId} · {candidate.purchaseCount}×
+                                          {active ? ' · selected' : ''}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
 
-                            <a
-                              href={line.searchUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-link"
-                            >
-                              {line.walmartItemId ? 'Swap ↗' : `Find for ${modeLabel} ↗`}
-                            </a>
-
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={() => {
-                                setEditingLinkId(
-                                  editingLinkId === line.groceryId ? null : line.groceryId,
-                                );
-                                setCustomLinkInput(line.walmartItemId ?? '');
-                              }}
-                            >
-                              Link ID
-                            </button>
-                          </div>
+                              <form
+                                style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  const extracted = extractWalmartItemId(customLinkInput);
+                                  if (extracted) {
+                                    if (onSetPreferredSku) {
+                                      onSetPreferredSku(
+                                        line.groceryName,
+                                        extracted,
+                                        line.groceryId,
+                                      );
+                                    } else {
+                                      onSetWalmartItemId(line.groceryId, extracted);
+                                    }
+                                    setEditingLinkId(null);
+                                    setCustomLinkInput('');
+                                  }
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  className="field-input"
+                                  style={{ flex: 1, minWidth: '180px' }}
+                                  value={customLinkInput}
+                                  onChange={(e) => setCustomLinkInput(e.target.value)}
+                                  placeholder="Search saved orders or paste Walmart URL / SKU…"
+                                />
+                                <button
+                                  type="submit"
+                                  className="btn btn-mist btn-sm"
+                                  disabled={!extractWalmartItemId(customLinkInput)}
+                                >
+                                  Save SKU
+                                </button>
+                                {isPreferred && onRemovePreferredSku && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    onClick={() => {
+                                      onRemovePreferredSku(line.ingredientKey);
+                                      setEditingLinkId(null);
+                                      setCustomLinkInput('');
+                                    }}
+                                  >
+                                    Reset
+                                  </button>
+                                )}
+                              </form>
+                            </div>
+                          )}
                         </div>
-
-                        {editingLinkId === line.groceryId && (
-                          <form
-                            style={{ display: 'flex', gap: '0.45rem', marginTop: '0.55rem' }}
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              const extracted = extractWalmartItemId(customLinkInput);
-                              if (extracted) {
-                                onSetWalmartItemId(line.groceryId, extracted);
-                                setEditingLinkId(null);
-                              }
-                            }}
-                          >
-                            <input
-                              type="text"
-                              className="field-input"
-                              value={customLinkInput}
-                              onChange={(e) => setCustomLinkInput(e.target.value)}
-                              placeholder="Paste Walmart product URL or item ID…"
-                            />
-                            <button type="submit" className="btn btn-mist btn-sm">
-                              Save
-                            </button>
-                          </form>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   <div
@@ -628,32 +753,160 @@ export function GroceryListView({
               ) : (
                 <div className="form-grid">
                   <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--ink-secondary)' }}>
-                    Items from your past Walmart orders take priority over the default catalog, so
-                    Forager picks your favorite brands and specialty items automatically.
+                    Build a personal Walmart product database from your past orders so Forager
+                    automatically matches ingredients to your preferred SKUs on every future list.
                   </p>
 
-                  {isChromeExtension() && (
-                    <button
-                      type="button"
-                      className="btn btn-sage"
-                      onClick={async () => {
-                        setImportFeedback('Reading items from your open Walmart tab…');
-                        const result = await syncWalmartOrdersFromActiveTab();
-                        if (result.items.length > 0) {
-                          onImportHistory(result.items);
-                          setImportFeedback(
-                            `Synced ${result.items.length} item${result.items.length === 1 ? '' : 's'} from your Walmart tab.`,
+                  {isChromeExtension() ? (
+                    <div className="guided-sync-card">
+                      <div className="guided-sync-header">
+                        <div className="guided-sync-title">Guided Walmart Order Sync</div>
+                        <p className="guided-sync-sub">
+                          Automatic capture is active — whenever you open or scroll{' '}
+                          <code>walmart.com/orders</code> or <code>walmart.com/my-items</code>,
+                          Forager quietly saves newly seen products into your database.
+                        </p>
+                      </div>
+
+                      <ol className="guided-sync-steps">
+                        <li>
+                          <span>1. Open your Walmart Purchase History (sign in if needed):</span>
+                          <button
+                            type="button"
+                            className="btn btn-surface btn-sm"
+                            onClick={() => void openWalmartOrdersTab()}
+                          >
+                            <ExternalLink size={13} />
+                            Open Walmart Orders
+                          </button>
+                        </li>
+                        <li>
+                          <span>
+                            2. Scan your visible history, Buy It Again, and recent orders in one
+                            pass:
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sage btn-sm"
+                            disabled={syncingHistory}
+                            onClick={async () => {
+                              setSyncingHistory(true);
+                              setImportFeedback(
+                                'Scanning your Walmart order history and Buy It Again items…',
+                              );
+                              try {
+                                const result = await syncFullWalmartOrderHistory();
+                                if (result.items.length > 0) {
+                                  onImportHistory(result.items);
+                                }
+                                if (result.stoppedByVerification) {
+                                  setImportFeedback(
+                                    result.error ||
+                                      'Walmart requested human verification — scan paused safely.',
+                                  );
+                                } else if (result.items.length > 0) {
+                                  setImportFeedback(
+                                    `Synced ${result.items.length} item${result.items.length === 1 ? '' : 's'} across ${result.pagesScanned} Walmart page${result.pagesScanned === 1 ? '' : 's'}.`,
+                                  );
+                                } else {
+                                  setImportFeedback(
+                                    result.error ||
+                                      'No items found yet — scroll your Walmart orders page and try again.',
+                                  );
+                                }
+                              } finally {
+                                setSyncingHistory(false);
+                              }
+                            }}
+                          >
+                            <RefreshCw size={14} />
+                            {syncingHistory ? 'Scanning Walmart orders…' : 'Scan Walmart order history'}
+                          </button>
+                        </li>
+                        <li>
+                          <span>3. Forager account backup:</span>
+                          {firebaseUser ? (
+                            <span className="sync-account-pill">
+                              <CheckCircle2 size={14} />
+                              Synced to {firebaseUser.email || firebaseUser.displayName || 'your account'}
+                            </span>
+                          ) : firebaseEnabled && onSignInWithGoogle ? (
+                            <button
+                              type="button"
+                              className="btn btn-mist btn-sm"
+                              onClick={() => void onSignInWithGoogle()}
+                            >
+                              Sign in to sync
+                            </button>
+                          ) : (
+                            <span className="sync-account-note">Saved locally in this browser</span>
+                          )}
+                        </li>
+                      </ol>
+                    </div>
+                  ) : (
+                    (firebaseUser || (firebaseEnabled && onSignInWithGoogle)) && (
+                      <div className="guided-sync-account-bar">
+                        {firebaseUser ? (
+                          <span className="sync-account-pill">
+                            <CheckCircle2 size={14} />
+                            Order history &amp; preferred SKUs sync privately to{' '}
+                            {firebaseUser.email || firebaseUser.displayName || 'your Forager account'}
+                          </span>
+                        ) : (
+                          <>
+                            <span className="sync-account-note">
+                              Sign in to save your Walmart order database and preferred SKUs to your
+                              Forager account.
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-mist btn-sm"
+                              onClick={() => void onSignInWithGoogle?.()}
+                            >
+                              Sign in
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )
+                  )}
+
+                  {preferredEntries.length > 0 && (
+                    <div className="form-grid" style={{ gap: '0.5rem' }}>
+                      <div className="field-label" style={{ marginBottom: 0 }}>
+                        Preferred SKU matches ({preferredEntries.length})
+                      </div>
+                      <div className="cart-lines" style={{ maxHeight: '180px', overflowY: 'auto' }}>
+                        {preferredEntries.map(([ingredientKey, skuId]) => {
+                          const matched = purchaseHistory.find(
+                            (item) => item.walmartItemId === skuId,
                           );
-                        } else {
-                          setImportFeedback(
-                            result.error || 'No items found on the active Walmart tab.',
+                          return (
+                            <div key={ingredientKey} className="cart-line">
+                              <div className="cart-line-info">
+                                <div className="cart-line-product">
+                                  {ingredientKey} → {matched?.productName ?? `Walmart #${skuId}`}
+                                </div>
+                                <div className="cart-line-need">
+                                  SKU #{skuId} · used automatically on future lists
+                                </div>
+                              </div>
+                              {onRemovePreferredSku && (
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  aria-label={`Remove preferred SKU for ${ingredientKey}`}
+                                  onClick={() => onRemovePreferredSku(ingredientKey)}
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              )}
+                            </div>
                           );
-                        }
-                      }}
-                    >
-                      <RefreshCw size={15} />
-                      Sync from open Walmart tab
-                    </button>
+                        })}
+                      </div>
+                    </div>
                   )}
 
                   {/* File upload */}

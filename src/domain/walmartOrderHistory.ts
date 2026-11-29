@@ -259,7 +259,69 @@ export function parseWalmartOrdersJson(jsonText: string): WalmartPurchaseItem[] 
   }
 }
 
-export function parseWalmartOrdersHtml(html: string): WalmartPurchaseItem[] {
+export function normalizeIngredientSkuKey(ingredientName: string): string {
+  const cleaned = cleanIngredientForMatching(ingredientName);
+  return (cleaned || ingredientName)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function collectOrderIdsFromNode(node: unknown, out: Set<string>): void {
+  if (!node) return;
+  if (Array.isArray(node)) {
+    for (const child of node) collectOrderIdsFromNode(child, out);
+    return;
+  }
+  if (typeof node !== 'object') return;
+  const obj = node as Record<string, unknown>;
+
+  for (const key of ['orderId', 'displayId', 'groupId']) {
+    const val = obj[key];
+    if (typeof val === 'string' && /^\d{10,22}$/.test(val.trim())) {
+      out.add(val.trim());
+    }
+  }
+  if (
+    typeof obj.id === 'string' &&
+    /^\d{10,22}$/.test(obj.id.trim()) &&
+    ('items' in obj || 'orderDate' in obj || 'groups' in obj || 'status' in obj)
+  ) {
+    out.add(obj.id.trim());
+  }
+
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === 'object') {
+      collectOrderIdsFromNode(val, out);
+    }
+  }
+}
+
+export function extractWalmartOrderLinks(html: string): string[] {
+  const orderIds = new Set<string>();
+
+  const hrefRegex = /href=["'](?:https?:\/\/(?:www\.)?walmart\.com)?\/orders\/(\d{10,22})(?:[/?#"']|$)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = hrefRegex.exec(html)) !== null) {
+    orderIds.add(match[1]);
+  }
+
+  const nextDataRegex = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = nextDataRegex.exec(html)) !== null) {
+    try {
+      const json = JSON.parse(scriptMatch[1].trim());
+      collectOrderIdsFromNode(json, orderIds);
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  return Array.from(orderIds).map((id) => `/orders/${id}`);
+}
+
+function extractRawItemsFromHtml(html: string): WalmartPurchaseItem[] {
   const collected: WalmartPurchaseItem[] = [];
 
   // 1. Extract from Walmart's Next.js embedded state (__NEXT_DATA__)
@@ -300,7 +362,47 @@ export function parseWalmartOrdersHtml(html: string): WalmartPurchaseItem[] {
     }
   }
 
-  return mergePurchaseHistory([], collected);
+  return collected;
+}
+
+/**
+ * Parses a single Walmart page (e.g. one order detail page or one /my-items page)
+ * and deduplicates repeated DOM/JSON occurrences of the same SKU within that page
+ * so a single order does not over-count purchase frequency.
+ */
+export function parseWalmartOrdersPageSinglePass(html: string): WalmartPurchaseItem[] {
+  const collected = extractRawItemsFromHtml(html);
+  const byId = new Map<string, WalmartPurchaseItem>();
+
+  for (const item of collected) {
+    if (!item.walmartItemId) continue;
+    const prev = byId.get(item.walmartItemId);
+    if (!prev) {
+      byId.set(item.walmartItemId, {
+        ...item,
+        purchaseCount: Math.max(1, item.purchaseCount || 1),
+      });
+    } else {
+      const bestName =
+        item.productName.length > prev.productName.length ? item.productName : prev.productName;
+      byId.set(item.walmartItemId, {
+        walmartItemId: prev.walmartItemId,
+        productName: bestName,
+        packageLabel: prev.packageLabel ?? item.packageLabel ?? extractPackageFromName(bestName),
+        purchaseCount: Math.max(prev.purchaseCount, item.purchaseCount || 1),
+        lastPurchasedAt: item.lastPurchasedAt || prev.lastPurchasedAt,
+      });
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => {
+    if (b.purchaseCount !== a.purchaseCount) return b.purchaseCount - a.purchaseCount;
+    return a.productName.localeCompare(b.productName);
+  });
+}
+
+export function parseWalmartOrdersHtml(html: string): WalmartPurchaseItem[] {
+  return parseWalmartOrdersPageSinglePass(html);
 }
 
 function parseCsvMatrix(csvText: string): string[][] {
@@ -482,8 +584,8 @@ export function matchFromPurchaseHistory(
     const minRecall = queryTokens.length === 1 ? 1.0 : queryTokens.length === 2 ? 0.75 : 0.6;
     if (recall < minRecall && exactPhraseBonus === 0) continue;
 
-    const frequencyBonus = Math.min(0.18, Math.log2(item.purchaseCount + 1) * 0.05);
-    const score = recall * 0.72 + precision * 0.2 + exactPhraseBonus + frequencyBonus;
+    const frequencyBonus = Math.min(0.28, Math.log2(item.purchaseCount + 1) * 0.09);
+    const score = recall * 0.72 + precision * 0.08 + exactPhraseBonus + frequencyBonus;
 
     if (score > bestScore) {
       bestScore = score;
@@ -492,6 +594,48 @@ export function matchFromPurchaseHistory(
   }
 
   return bestScore >= 0.58 ? bestItem : null;
+}
+
+export function findPreferredSkuCandidates(
+  ingredientName: string,
+  history: WalmartPurchaseItem[],
+  limit = 6,
+): WalmartPurchaseItem[] {
+  if (history.length === 0) return [];
+
+  const cleanedQuery = cleanIngredientForMatching(ingredientName);
+  const queryTokens = tokenize(cleanedQuery);
+  if (queryTokens.length === 0) {
+    return history.slice(0, limit);
+  }
+
+  const scored: Array<{ item: WalmartPurchaseItem; score: number }> = [];
+
+  for (const item of history) {
+    const prodLower = item.productName.toLowerCase();
+    const prodTokens = tokenize(item.productName);
+    if (prodTokens.length === 0) continue;
+
+    const prodTokenSet = new Set(prodTokens);
+    let matchedCount = 0;
+    for (const qt of queryTokens) {
+      if (prodTokenSet.has(qt) || prodTokens.some((pt) => pt.includes(qt) || qt.includes(pt))) {
+        matchedCount += 1;
+      }
+    }
+    if (matchedCount === 0) continue;
+
+    const recall = matchedCount / queryTokens.length;
+    const precision = matchedCount / prodTokens.length;
+    const exactPhraseBonus = cleanedQuery.length >= 4 && prodLower.includes(cleanedQuery) ? 0.35 : 0;
+    const frequencyBonus = Math.min(0.32, Math.log2(item.purchaseCount + 1) * 0.11);
+    const score = recall * 0.7 + precision * 0.08 + exactPhraseBonus + frequencyBonus;
+
+    scored.push({ item, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((s) => s.item);
 }
 
 export const SAMPLE_WALMART_ORDERS_CSV = [

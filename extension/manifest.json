@@ -25,6 +25,16 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.walmart.com/orders*",
+        "https://www.walmart.com/my-items*"
+      ],
+      "js": ["walmartObserver.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "externally_connectable": {
     "matches": [
       "https://forager-f0fbc.web.app/*",

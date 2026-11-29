@@ -12,6 +12,7 @@ function copyExtensionAssetsPlugin(): Plugin {
       mkdirSync(outDir, { recursive: true });
       cpSync(resolve(root, 'extension/manifest.json'), resolve(outDir, 'manifest.json'));
       cpSync(resolve(root, 'extension/background.js'), resolve(outDir, 'background.js'));
+      cpSync(resolve(root, 'extension/walmartObserver.js'), resolve(outDir, 'walmartObserver.js'));
       const iconsDir = resolve(root, 'extension/icons');
       if (existsSync(iconsDir)) {
         cpSync(iconsDir, resolve(outDir, 'icons'), { recursive: true });

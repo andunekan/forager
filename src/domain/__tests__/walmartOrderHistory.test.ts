@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   cleanIngredientForMatching,
+  extractWalmartOrderLinks,
+  findPreferredSkuCandidates,
   matchFromPurchaseHistory,
   mergePurchaseHistory,
+  normalizeIngredientSkuKey,
   parseWalmartOrdersCsv,
   parseWalmartOrdersHtml,
   parseWalmartOrdersJson,
+  parseWalmartOrdersPageSinglePass,
   parseWalmartOrdersText,
   WALMART_BOOKMARKLET_HREF,
   type WalmartPurchaseItem,
@@ -113,5 +117,46 @@ describe('walmartOrderHistory', () => {
   it('exposes a valid javascript: bookmarklet for walmart.com/orders', () => {
     expect(WALMART_BOOKMARKLET_HREF.startsWith('javascript:')).toBe(true);
     expect(WALMART_BOOKMARKLET_HREF).toContain('walmart-past-orders.json');
+  });
+
+  it('extracts unique Walmart order detail links and deduplicates items within a single page pass', () => {
+    const ordersHtml = `
+      <html><body>
+        <a href="/orders/20001234567890">Order #1</a>
+        <a href="https://www.walmart.com/orders/20001234567890?tab=items">Duplicate link</a>
+        <a href="/orders/20009876543210">Order #2</a>
+        <script id="__NEXT_DATA__" type="application/json">
+          { "props": { "pageProps": { "orders": [{ "id": "20005555555555", "items": [{ "usItemId": "17777211", "name": "Kerrygold Pure Irish Unsalted Butter, 8 oz", "quantity": 1 }] }] } } }
+        </script>
+        <a href="/ip/Kerrygold-Unsalted-Butter/17777211">Kerrygold Butter</a>
+        <a href="/ip/Kerrygold-Unsalted-Butter/17777211">Kerrygold Butter</a>
+      </body></html>
+    `;
+
+    const orderLinks = extractWalmartOrderLinks(ordersHtml);
+    expect(orderLinks).toContain('/orders/20001234567890');
+    expect(orderLinks).toContain('/orders/20009876543210');
+    expect(orderLinks).toContain('/orders/20005555555555');
+    expect(orderLinks).toHaveLength(3);
+
+    const singlePass = parseWalmartOrdersPageSinglePass(ordersHtml);
+    expect(singlePass).toHaveLength(1);
+    expect(singlePass[0].walmartItemId).toBe('17777211');
+    expect(singlePass[0].productName).toBe('Kerrygold Pure Irish Unsalted Butter, 8 oz');
+    expect(singlePass[0].purchaseCount).toBe(1);
+  });
+
+  it('normalizes canonical ingredient keys and ranks preferred SKU candidates from purchase history', () => {
+    expect(normalizeIngredientSkuKey('2 tbsp unsalted butter, softened')).toBe('unsalted butter');
+    expect(normalizeIngredientSkuKey('(15 oz) can chickpeas, drained')).toBe('chickpeas');
+
+    const history: WalmartPurchaseItem[] = [
+      { walmartItemId: '11111111', productName: 'Great Value Unsalted Butter, 16 oz', purchaseCount: 2 },
+      { walmartItemId: '17777211', productName: 'Kerrygold Pure Irish Unsalted Butter, 8 oz', purchaseCount: 6 },
+      { walmartItemId: '99999999', productName: 'Raos Homemade Marinara Sauce, 24 oz', purchaseCount: 5 },
+    ];
+
+    const candidates = findPreferredSkuCandidates('unsalted butter', history);
+    expect(candidates.map((c) => c.walmartItemId)).toEqual(['17777211', '11111111']);
   });
 });

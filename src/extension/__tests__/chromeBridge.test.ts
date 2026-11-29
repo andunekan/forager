@@ -3,6 +3,7 @@ import {
   importRecipeFromActiveTab,
   isChromeExtension,
   openWalmartCartBatchesInChrome,
+  syncFullWalmartOrderHistory,
   syncWalmartOrdersFromActiveTab,
 } from '../chromeBridge';
 
@@ -132,5 +133,46 @@ describe('chromeBridge', () => {
     expect(createMock).toHaveBeenCalledTimes(2);
     expect(createMock).toHaveBeenNthCalledWith(1, { url: urls[0], active: false });
     expect(createMock).toHaveBeenNthCalledWith(2, { url: urls[1], active: true });
+  });
+
+  it('deep-scans multiple Walmart order pages and accurately counts repeat purchases across orders', async () => {
+    const order1Html = `
+      <html><body>
+        <a href="/ip/Kerrygold-Pure-Irish-Unsalted-Butter-8-oz/17777211">Kerrygold Pure Irish Unsalted Butter, 8 oz</a>
+        <a href="/ip/Horizon-Organic-Whole-Milk-64-oz/10450114">Horizon Organic Whole Milk, 64 fl oz</a>
+      </body></html>
+    `;
+    const order2Html = `
+      <html><body>
+        <a href="/ip/Kerrygold-Pure-Irish-Unsalted-Butter-8-oz/17777211">Kerrygold Pure Irish Unsalted Butter, 8 oz</a>
+        <a href="/ip/Good-Seasons-Italian-Dressing-Mix/10291641">Good Seasons Italian Salad Dressing Mix, 0.7 oz</a>
+      </body></html>
+    `;
+
+    g.chrome = {
+      runtime: { id: 'forager-ext-id' },
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 12, url: 'https://www.walmart.com/orders' }]),
+        create: vi.fn(),
+      },
+      scripting: {
+        executeScript: vi.fn().mockResolvedValue([
+          {
+            result: {
+              pagesHtml: [order1Html, order2Html],
+              stoppedByVerification: false,
+            },
+          },
+        ]),
+      },
+    };
+
+    const result = await syncFullWalmartOrderHistory();
+    expect(result.error).toBeUndefined();
+    expect(result.pagesScanned).toBe(2);
+    expect(result.stoppedByVerification).toBe(false);
+    expect(result.items).toHaveLength(3);
+    expect(result.items.find((i) => i.walmartItemId === '17777211')?.purchaseCount).toBe(2);
+    expect(result.items.find((i) => i.walmartItemId === '10291641')?.purchaseCount).toBe(1);
   });
 });

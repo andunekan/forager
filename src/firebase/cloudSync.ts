@@ -13,6 +13,7 @@ export interface ForagerUserState {
   checkedMap: Record<string, boolean>;
   extraItems: GroceryItem[];
   walmartItemIds: Record<string, string>;
+  preferredSkus?: Record<string, string>;
   walmartHistory: WalmartPurchaseItem[];
   walmartFulfillment: WalmartFulfillment;
   walmartStoreId: string;
@@ -82,6 +83,7 @@ export function mergeLocalAndCloudState(
     checkedMap: { ...local.checkedMap, ...cloud.checkedMap },
     extraItems: Array.from(extraMap.values()),
     walmartItemIds: { ...local.walmartItemIds, ...cloud.walmartItemIds },
+    preferredSkus: { ...(local.preferredSkus ?? {}), ...(cloud.preferredSkus ?? {}) },
     walmartHistory: mergedHistory,
     walmartFulfillment: cloud.walmartFulfillment || local.walmartFulfillment || 'pickup',
     walmartStoreId: cloud.walmartStoreId || local.walmartStoreId || '',

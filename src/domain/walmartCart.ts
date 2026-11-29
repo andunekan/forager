@@ -2,6 +2,7 @@ import type { GroceryItem } from '../types/recipe';
 import {
   cleanIngredientForMatching,
   matchFromPurchaseHistory,
+  normalizeIngredientSkuKey,
   type WalmartPurchaseItem,
 } from './walmartOrderHistory';
 
@@ -20,6 +21,7 @@ export interface WalmartCatalogEntry {
 export interface WalmartCartLine {
   groceryId: string;
   groceryName: string;
+  ingredientKey: string;
   neededLabel: string;
   walmartItemId: string | null;
   productName: string;
@@ -28,6 +30,7 @@ export interface WalmartCartLine {
   searchUrl: string;
   productUrl: string | null;
   matchSource: WalmartMatchSource;
+  purchaseCount?: number;
 }
 
 export interface WalmartCartOptions {
@@ -242,32 +245,40 @@ export function matchWalmartProducts(
   items: GroceryItem[],
   fulfillment: WalmartFulfillment = 'pickup',
   personalHistory: WalmartPurchaseItem[] = [],
+  preferredSkus: Record<string, string> = {},
 ): WalmartCartLine[] {
   return items
     .filter((item) => !item.checked)
     .map((item) => {
       const cleanedQuery = cleanIngredientForMatching(item.name) || item.name;
-      const historyMatch = !item.walmartItemId
+      const ingredientKey = normalizeIngredientSkuKey(item.name);
+      const pinnedItemId =
+        item.walmartItemId || (ingredientKey ? preferredSkus[ingredientKey] : undefined);
+
+      const historyMatch = !pinnedItemId
         ? matchFromPurchaseHistory(item.name, personalHistory)
         : null;
       const catalogMatch =
-        !item.walmartItemId && !historyMatch ? findCatalogMatch(cleanedQuery) : null;
+        !pinnedItemId && !historyMatch ? findCatalogMatch(cleanedQuery) : null;
 
       let itemId: string | null = null;
       let productName = item.name;
       let packageLabel = '1 item';
       let matchSource: WalmartMatchSource = 'none';
+      let purchaseCount: number | undefined;
 
-      if (item.walmartItemId) {
-        itemId = item.walmartItemId;
-        const known = personalHistory.find((h) => h.walmartItemId === item.walmartItemId);
-        productName = known?.productName ?? `Linked Walmart item #${item.walmartItemId}`;
+      if (pinnedItemId) {
+        itemId = pinnedItemId;
+        const known = personalHistory.find((h) => h.walmartItemId === pinnedItemId);
+        productName = known?.productName ?? `Linked Walmart item #${pinnedItemId}`;
         packageLabel = known?.packageLabel ?? '1 item';
+        purchaseCount = known?.purchaseCount;
         matchSource = 'linked';
       } else if (historyMatch) {
         itemId = historyMatch.walmartItemId;
         productName = historyMatch.productName;
         packageLabel = historyMatch.packageLabel ?? '1 item';
+        purchaseCount = historyMatch.purchaseCount;
         matchSource = 'history';
       } else if (catalogMatch) {
         itemId = catalogMatch.walmartItemId;
@@ -283,6 +294,7 @@ export function matchWalmartProducts(
       return {
         groceryId: item.id,
         groceryName: item.name,
+        ingredientKey,
         neededLabel,
         walmartItemId: itemId,
         productName,
@@ -291,6 +303,7 @@ export function matchWalmartProducts(
         searchUrl: buildWalmartSearchUrl(cleanedQuery, fulfillment),
         productUrl: itemId ? `https://www.walmart.com/ip/${itemId}` : null,
         matchSource,
+        purchaseCount,
       };
     });
 }
