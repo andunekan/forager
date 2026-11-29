@@ -1739,6 +1739,310 @@ img {
   color: var(--ink-secondary);
 }
 
+/* ==========================================================================
+   Walmart Orders Browsable View & Live Extension Status
+   ========================================================================== */
+
+.nav-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4fa66c;
+  box-shadow: 0 0 0 3px rgba(79, 166, 108, 0.22);
+  flex-shrink: 0;
+}
+
+.orders-view {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+}
+
+.orders-status-card {
+  background: linear-gradient(155deg, rgba(230, 240, 227, 0.56), rgba(229, 238, 248, 0.48));
+  border: 1px solid #d4e4cf;
+  border-radius: var(--radius-md);
+  padding: 1rem 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.orders-status-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.status-dot-active {
+  background: #4fa66c;
+  box-shadow: 0 0 0 4px rgba(79, 166, 108, 0.2);
+}
+
+.status-dot-watching {
+  background: #5b92c7;
+  box-shadow: 0 0 0 4px rgba(91, 146, 199, 0.2);
+}
+
+.status-dot-paused {
+  background: #d89b3c;
+  box-shadow: 0 0 0 4px rgba(216, 155, 60, 0.22);
+}
+
+.status-dot-idle {
+  background: #b5b0a6;
+}
+
+.orders-status-headline {
+  font-weight: 600;
+  font-size: 0.92rem;
+  color: var(--ink-primary);
+}
+
+.orders-status-detail {
+  margin: 0.25rem 0 0 1.05rem;
+  font-size: 0.81rem;
+  color: var(--ink-secondary);
+}
+
+.orders-status-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.orders-stats-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.orders-stat-tile {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 0.8rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.orders-stat-value {
+  font-family: var(--font-serif);
+  font-size: 1.35rem;
+  line-height: 1.1;
+  color: var(--ink-primary);
+}
+
+.orders-stat-label {
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+}
+
+.orders-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.orders-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.orders-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.orders-filter-pills {
+  display: inline-flex;
+  gap: 0.3rem;
+  background: var(--bg-subtle);
+  padding: 0.22rem;
+  border-radius: var(--radius-pill);
+}
+
+.pill-btn {
+  padding: 0.32rem 0.72rem;
+  border-radius: var(--radius-pill);
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  background: transparent;
+  transition: background-color 150ms, color 150ms;
+}
+
+.pill-btn.active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  box-shadow: 0 1px 3px rgba(72, 62, 50, 0.06);
+}
+
+.orders-sort-select {
+  width: auto;
+  min-width: 132px;
+  padding: 0.4rem 0.7rem;
+  font-size: 0.8rem;
+}
+
+.orders-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.order-item-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 13px;
+  padding: 0.78rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  transition: border-color 150ms;
+}
+
+.order-item-card:hover {
+  border-color: #d3ddd0;
+}
+
+.order-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.order-item-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.order-item-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--ink-primary);
+  text-decoration: none;
+}
+
+.order-item-title:hover {
+  color: var(--sage-ink);
+  text-decoration: underline;
+}
+
+.order-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+}
+
+.order-pinned-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.25rem;
+}
+
+.order-pinned-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.16rem 0.52rem;
+  border-radius: var(--radius-pill);
+  background: rgba(239, 233, 248, 0.78);
+  color: var(--lavender-ink);
+  font-size: 0.73rem;
+  font-weight: 500;
+}
+
+.order-pinned-remove {
+  margin-left: 0.1rem;
+  color: var(--lavender-ink);
+  font-size: 0.88rem;
+  line-height: 1;
+  padding: 0 0.15rem;
+  border-radius: 50%;
+}
+
+.order-pinned-remove:hover {
+  background: rgba(93, 75, 128, 0.14);
+}
+
+.order-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.order-pin-form {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  padding-top: 0.55rem;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.order-pin-form .field-input {
+  flex: 1;
+  min-width: 180px;
+}
+
+.orders-empty-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 2.5rem 1.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.orders-empty-card p {
+  max-width: 480px;
+  margin: 0;
+}
+
+.orders-import-details {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 0.85rem 1rem;
+}
+
+.orders-import-summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
 .avatar-btn {
   width: 32px;
   height: 32px;

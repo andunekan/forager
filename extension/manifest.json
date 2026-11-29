@@ -28,8 +28,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.walmart.com/orders*",
-        "https://www.walmart.com/my-items*"
+        "https://www.walmart.com/*"
       ],
       "js": ["walmartObserver.js"],
       "run_at": "document_idle"

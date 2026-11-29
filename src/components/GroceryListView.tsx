@@ -64,6 +64,7 @@ interface GroceryListViewProps {
   onSetWalmartItemId: (groceryId: string, itemId: string) => void;
   onSetPreferredSku?: (ingredientName: string, itemId: string, groceryId?: string) => void;
   onRemovePreferredSku?: (ingredientKey: string) => void;
+  onOpenOrders?: () => void;
   onGoToWeek: () => void;
 }
 
@@ -101,6 +102,7 @@ export function GroceryListView({
   onSetWalmartItemId,
   onSetPreferredSku,
   onRemovePreferredSku,
+  onOpenOrders,
   onGoToWeek,
 }: GroceryListViewProps) {
   const [extraInput, setExtraInput] = useState('');
@@ -326,6 +328,18 @@ export function GroceryListView({
               <ShoppingBag size={15} />
               Review &amp; add to Walmart Cart
             </button>
+            {onOpenOrders && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ justifyContent: 'flex-start', paddingLeft: 0 }}
+                onClick={onOpenOrders}
+              >
+                {purchaseHistory.length > 0
+                  ? `Browse ${purchaseHistory.length} saved past orders →`
+                  : 'Browse & sync order history →'}
+              </button>
+            )}
           </div>
 
           <div className="extra-item-card">

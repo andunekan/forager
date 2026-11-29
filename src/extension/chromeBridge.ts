@@ -38,6 +38,14 @@ interface ChromeApi {
       url?: string;
     }) => Promise<ChromeTab[]>;
     create: (createProperties: { url: string; active?: boolean }) => Promise<ChromeTab>;
+    onActivated?: {
+      addListener: (fn: () => void) => void;
+      removeListener: (fn: () => void) => void;
+    };
+    onUpdated?: {
+      addListener: (fn: (tabId: number, changeInfo: { status?: string; url?: string }) => void) => void;
+      removeListener: (fn: (tabId: number, changeInfo: { status?: string; url?: string }) => void) => void;
+    };
   };
   scripting?: {
     executeScript: <T, A extends unknown[] = []>(injection: {
@@ -50,6 +58,20 @@ interface ChromeApi {
 
 export const PENDING_WALMART_SYNC_KEY = 'forager.pendingWalmartSync';
 export const WALMART_AUTO_SYNC_MESSAGE = 'FORAGER_WALMART_AUTO_SYNC';
+export const WALMART_OBSERVER_STATUS_KEY = 'forager.walmartObserverStatus';
+export const WALMART_OBSERVER_STATUS_MESSAGE = 'FORAGER_WALMART_OBSERVER_STATUS';
+
+export interface WalmartObserverStatus {
+  state: 'captured' | 'watching' | 'verification_gate' | 'idle';
+  url?: string;
+  pathname?: string;
+  visibleItemCount: number;
+  newItemCount?: number;
+  orderLinksCount?: number;
+  updatedAt?: string;
+  activeTabUrl?: string;
+  onWalmartOrdersPage?: boolean;
+}
 
 function getChromeApi(): ChromeApi | undefined {
   return (globalThis as unknown as { chrome?: ChromeApi }).chrome;
@@ -367,6 +389,114 @@ export function subscribeAutoSyncedWalmartOrders(
   api.runtime.onMessage?.addListener(listener);
   return () => {
     api.runtime?.onMessage?.removeListener(listener);
+  };
+}
+
+function isWalmartOrdersUrl(url?: string): boolean {
+  if (!url) return false;
+  return /https?:\/\/(?:www\.)?walmart\.com\/(orders|my-items|purchase-history)(\/|$|\?)/i.test(url);
+}
+
+/**
+ * Inspects the active browser tab + the latest telemetry written by
+ * `walmartObserver.js` so the Orders view can display clear live reading status.
+ */
+export async function getWalmartObserverStatus(): Promise<WalmartObserverStatus> {
+  const api = getChromeApi();
+  if (!api?.runtime?.id) {
+    return { state: 'idle', visibleItemCount: 0, onWalmartOrdersPage: false };
+  }
+
+  let activeTabUrl: string | undefined;
+  try {
+    if (api.tabs?.query) {
+      const [activeTab] = await api.tabs.query({ active: true, currentWindow: true });
+      activeTabUrl = activeTab?.url;
+    }
+  } catch {
+    // Ignore tab query errors
+  }
+
+  const onWalmartOrdersPage = isWalmartOrdersUrl(activeTabUrl);
+  let storedStatus: Partial<WalmartObserverStatus> | null = null;
+
+  try {
+    if (api.storage?.local?.get) {
+      const data = await api.storage.local.get([WALMART_OBSERVER_STATUS_KEY]);
+      const raw = data[WALMART_OBSERVER_STATUS_KEY];
+      if (raw && typeof raw === 'object') {
+        storedStatus = raw as Partial<WalmartObserverStatus>;
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+
+  if (storedStatus && storedStatus.state) {
+    return {
+      state: storedStatus.state,
+      url: storedStatus.url,
+      pathname: storedStatus.pathname,
+      visibleItemCount: typeof storedStatus.visibleItemCount === 'number' ? storedStatus.visibleItemCount : 0,
+      newItemCount: typeof storedStatus.newItemCount === 'number' ? storedStatus.newItemCount : undefined,
+      orderLinksCount: typeof storedStatus.orderLinksCount === 'number' ? storedStatus.orderLinksCount : undefined,
+      updatedAt: storedStatus.updatedAt,
+      activeTabUrl,
+      onWalmartOrdersPage,
+    };
+  }
+
+  return {
+    state: onWalmartOrdersPage ? 'watching' : 'idle',
+    url: activeTabUrl,
+    visibleItemCount: 0,
+    activeTabUrl,
+    onWalmartOrdersPage,
+  };
+}
+
+/**
+ * Subscribes to live status updates from `walmartObserver.js` and active tab changes.
+ */
+export function subscribeWalmartObserverStatus(
+  onStatus: (status: WalmartObserverStatus) => void,
+): () => void {
+  const api = getChromeApi();
+  if (!api?.runtime?.id) return () => {};
+
+  const refresh = () => {
+    void getWalmartObserverStatus().then(onStatus);
+  };
+
+  refresh();
+
+  const messageListener = (message: unknown) => {
+    if (!message || typeof message !== 'object') return;
+    const msg = message as { type?: string; status?: WalmartObserverStatus };
+    if (msg.type === WALMART_OBSERVER_STATUS_MESSAGE && msg.status) {
+      onStatus({
+        ...msg.status,
+        onWalmartOrdersPage: isWalmartOrdersUrl(msg.status.url),
+        activeTabUrl: msg.status.url,
+      });
+    }
+  };
+
+  const tabActivatedListener = () => refresh();
+  const tabUpdatedListener = (_tabId: number, changeInfo: { status?: string; url?: string }) => {
+    if (changeInfo.url || changeInfo.status === 'complete') {
+      refresh();
+    }
+  };
+
+  api.runtime.onMessage?.addListener(messageListener);
+  api.tabs?.onActivated?.addListener(tabActivatedListener);
+  api.tabs?.onUpdated?.addListener(tabUpdatedListener);
+
+  return () => {
+    api.runtime?.onMessage?.removeListener(messageListener);
+    api.tabs?.onActivated?.removeListener(tabActivatedListener);
+    api.tabs?.onUpdated?.removeListener(tabUpdatedListener);
   };
 }
 

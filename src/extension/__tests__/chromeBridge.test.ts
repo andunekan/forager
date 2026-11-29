@@ -1,17 +1,41 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  getWalmartObserverStatus,
   importRecipeFromActiveTab,
   isChromeExtension,
   openWalmartCartBatchesInChrome,
+  subscribeWalmartObserverStatus,
   syncFullWalmartOrderHistory,
   syncWalmartOrdersFromActiveTab,
+  WALMART_OBSERVER_STATUS_KEY,
+  WALMART_OBSERVER_STATUS_MESSAGE,
 } from '../chromeBridge';
 
 type MockChrome = {
-  runtime?: { id?: string };
+  runtime?: {
+    id?: string;
+    onMessage?: {
+      addListener: ReturnType<typeof vi.fn>;
+      removeListener: ReturnType<typeof vi.fn>;
+    };
+  };
+  storage?: {
+    local?: {
+      get: ReturnType<typeof vi.fn>;
+      remove?: ReturnType<typeof vi.fn>;
+    };
+  };
   tabs?: {
     query: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>;
+    onActivated?: {
+      addListener: ReturnType<typeof vi.fn>;
+      removeListener: ReturnType<typeof vi.fn>;
+    };
+    onUpdated?: {
+      addListener: ReturnType<typeof vi.fn>;
+      removeListener: ReturnType<typeof vi.fn>;
+    };
   };
   scripting?: {
     executeScript: ReturnType<typeof vi.fn>;
@@ -174,5 +198,73 @@ describe('chromeBridge', () => {
     expect(result.items).toHaveLength(3);
     expect(result.items.find((i) => i.walmartItemId === '17777211')?.purchaseCount).toBe(2);
     expect(result.items.find((i) => i.walmartItemId === '10291641')?.purchaseCount).toBe(1);
+  });
+
+  it('reports live Walmart observer status from active tab, storage, and runtime broadcasts', async () => {
+    let runtimeListener: ((msg: unknown) => void) | null = null;
+    g.chrome = {
+      runtime: {
+        id: 'forager-ext-id',
+        onMessage: {
+          addListener: vi.fn((fn: (msg: unknown) => void) => {
+            runtimeListener = fn;
+          }),
+          removeListener: vi.fn(),
+        },
+      },
+      storage: {
+        local: {
+          get: vi.fn().mockResolvedValue({
+            [WALMART_OBSERVER_STATUS_KEY]: {
+              state: 'watching',
+              url: 'https://www.walmart.com/orders',
+              pathname: '/orders',
+              visibleItemCount: 0,
+              orderLinksCount: 5,
+              updatedAt: '2026-11-28T17:30:00.000Z',
+            },
+          }),
+        },
+      },
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 12, url: 'https://www.walmart.com/orders' }]),
+        create: vi.fn(),
+        onActivated: { addListener: vi.fn(), removeListener: vi.fn() },
+        onUpdated: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+
+    const initial = await getWalmartObserverStatus();
+    expect(initial.state).toBe('watching');
+    expect(initial.onWalmartOrdersPage).toBe(true);
+    expect(initial.orderLinksCount).toBe(5);
+
+    const received: unknown[] = [];
+    const unsub = subscribeWalmartObserverStatus((status) => received.push(status));
+    expect(runtimeListener).not.toBeNull();
+
+    runtimeListener!({
+      type: WALMART_OBSERVER_STATUS_MESSAGE,
+      status: {
+        state: 'captured',
+        url: 'https://www.walmart.com/orders/20001234567890',
+        pathname: '/orders/20001234567890',
+        visibleItemCount: 11,
+        newItemCount: 11,
+        orderLinksCount: 0,
+        updatedAt: '2026-11-28T17:31:00.000Z',
+      },
+    });
+
+    expect(received).toContainEqual(
+      expect.objectContaining({
+        state: 'captured',
+        visibleItemCount: 11,
+        onWalmartOrdersPage: true,
+      }),
+    );
+
+    unsub();
+    expect(g.chrome.runtime?.onMessage?.removeListener).toHaveBeenCalled();
   });
 });

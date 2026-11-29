@@ -15,6 +15,7 @@ import { AddRecipeModal } from './components/AddRecipeModal';
 import { ExportRecipesModal } from './components/ExportRecipesModal';
 import { GroceryListView } from './components/GroceryListView';
 import { RecipeDetailModal } from './components/RecipeDetailModal';
+import { WalmartOrdersView } from './components/WalmartOrdersView';
 import { WeekPlannerView } from './components/WeekPlannerView';
 import { SEED_PLAN, SEED_RECIPES } from './data/seedRecipes';
 import { aggregateGroceries, categorizeAisle } from './domain/groceryAggregator';
@@ -33,9 +34,12 @@ import {
   type WalmartPurchaseItem,
 } from './domain/walmartOrderHistory';
 import {
+  getWalmartObserverStatus,
   isChromeExtension,
   openExtensionFullTab,
   subscribeAutoSyncedWalmartOrders,
+  subscribeWalmartObserverStatus,
+  type WalmartObserverStatus,
 } from './extension/chromeBridge';
 import {
   loadCloudState,
@@ -54,7 +58,7 @@ import {
 import type { GroceryItem, PlannedMeal, Recipe } from './types/recipe';
 import { loadFromStorage, saveToStorage } from './utils/storage';
 
-type ActiveView = 'recipes' | 'week' | 'list';
+type ActiveView = 'recipes' | 'week' | 'list' | 'orders';
 
 const STORAGE_KEYS = {
   recipes: 'forager.recipes.v1',
@@ -64,6 +68,7 @@ const STORAGE_KEYS = {
   walmartIds: 'forager.walmartIds.v1',
   preferredSkus: 'forager.preferredSkus.v1',
   walmartHistory: 'forager.walmartHistory.v1',
+  walmartLastSyncAt: 'forager.walmartLastSyncAt.v1',
   fulfillment: 'forager.walmartFulfillment.v1',
   storeId: 'forager.walmartStoreId.v1',
 };
@@ -113,6 +118,10 @@ export default function App() {
   const [walmartStoreId, setWalmartStoreId] = useState<string>(() =>
     loadFromStorage(STORAGE_KEYS.storeId, '', 'meadow.walmartStoreId.v1'),
   );
+  const [lastWalmartSyncAt, setLastWalmartSyncAt] = useState<string | null>(() =>
+    loadFromStorage<string | null>(STORAGE_KEYS.walmartLastSyncAt, null),
+  );
+  const [observerStatus, setObserverStatus] = useState<WalmartObserverStatus | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [sortByProtein, setSortByProtein] = useState(false);
@@ -175,15 +184,20 @@ export default function App() {
   useEffect(() => saveToStorage(STORAGE_KEYS.walmartIds, walmartItemIds), [walmartItemIds]);
   useEffect(() => saveToStorage(STORAGE_KEYS.preferredSkus, preferredSkus), [preferredSkus]);
   useEffect(() => saveToStorage(STORAGE_KEYS.walmartHistory, walmartHistory), [walmartHistory]);
+  useEffect(
+    () => saveToStorage(STORAGE_KEYS.walmartLastSyncAt, lastWalmartSyncAt),
+    [lastWalmartSyncAt],
+  );
   useEffect(() => saveToStorage(STORAGE_KEYS.fulfillment, walmartFulfillment), [walmartFulfillment]);
   useEffect(() => saveToStorage(STORAGE_KEYS.storeId, walmartStoreId), [walmartStoreId]);
 
-  // Automatically merge Walmart order items captured while browsing walmart.com/orders in the extension
+  // Automatically merge Walmart order items & live observer status while browsing walmart.com/orders
   useEffect(() => {
     if (!isChromeExtension()) return;
-    return subscribeAutoSyncedWalmartOrders((incoming) => {
+    const unsubItems = subscribeAutoSyncedWalmartOrders((incoming) => {
       if (incoming.length === 0) return;
       setWalmartHistory((prev) => mergePurchaseHistory(prev, incoming));
+      setLastWalmartSyncAt(new Date().toISOString());
       setToast(
         `Synced ${incoming.length} Walmart item${incoming.length === 1 ? '' : 's'} from your order history`,
       );
@@ -191,6 +205,13 @@ export default function App() {
         setToast((current) => (current?.startsWith('Synced ') ? null : current));
       }, 2800);
     });
+    const unsubStatus = subscribeWalmartObserverStatus((status) => {
+      setObserverStatus(status);
+    });
+    return () => {
+      unsubItems();
+      unsubStatus();
+    };
   }, []);
 
   // Subscribe to Firebase Auth state
@@ -483,6 +504,7 @@ export default function App() {
   const handleImportWalmartHistory = (incoming: WalmartPurchaseItem[]) => {
     if (incoming.length === 0) return;
     setWalmartHistory((prev) => mergePurchaseHistory(prev, incoming));
+    setLastWalmartSyncAt(new Date().toISOString());
     showToast(`Saved ${incoming.length} Walmart item${incoming.length === 1 ? '' : 's'} from your orders`);
   };
 
@@ -493,6 +515,27 @@ export default function App() {
   const handleClearWalmartHistory = () => {
     setWalmartHistory([]);
     showToast('Cleared saved Walmart order history');
+  };
+
+  const handleAddHistoryItemToList = (item: WalmartPurchaseItem) => {
+    const extra: GroceryItem = {
+      id: createId('extra'),
+      name: item.productName,
+      quantity: 1,
+      unit: '',
+      aisle: categorizeAisle(item.productName),
+      checked: false,
+      sources: ['Walmart orders'],
+      custom: true,
+      walmartItemId: item.walmartItemId,
+    };
+    setExtraItems((prev) => [...prev, extra]);
+    showToast(`Added "${item.productName}" to your grocery list`);
+  };
+
+  const handleRefreshObserverStatus = async () => {
+    const status = await getWalmartObserverStatus();
+    setObserverStatus(status);
   };
 
   return (
@@ -535,6 +578,23 @@ export default function App() {
               List
               {remainingGroceryCount > 0 && (
                 <span className="nav-count">{remainingGroceryCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`nav-tab ${view === 'orders' ? 'active' : ''}`}
+              onClick={() => setView('orders')}
+            >
+              {observerStatus?.onWalmartOrdersPage && (
+                <span
+                  className="nav-live-dot"
+                  title="Extension is actively reading Walmart orders"
+                  aria-hidden="true"
+                />
+              )}
+              Orders
+              {walmartHistory.length > 0 && (
+                <span className="nav-count">{walmartHistory.length}</span>
               )}
             </button>
           </nav>
@@ -825,7 +885,29 @@ export default function App() {
             onSetWalmartItemId={handleSetWalmartItemId}
             onSetPreferredSku={handleSetPreferredSku}
             onRemovePreferredSku={handleRemovePreferredSku}
+            onOpenOrders={() => setView('orders')}
             onGoToWeek={() => setView('week')}
+          />
+        )}
+
+        {view === 'orders' && (
+          <WalmartOrdersView
+            purchaseHistory={walmartHistory}
+            preferredSkus={preferredSkus}
+            observerStatus={observerStatus}
+            lastSyncedAt={lastWalmartSyncAt}
+            firebaseEnabled={firebaseEnabled}
+            firebaseUser={firebaseUser}
+            onSignInWithGoogle={handleGoogleSignIn}
+            onImportHistory={handleImportWalmartHistory}
+            onRemoveHistoryItem={handleRemoveWalmartHistoryItem}
+            onClearHistory={handleClearWalmartHistory}
+            onSetPreferredSku={(ingredientName, itemId) =>
+              handleSetPreferredSku(ingredientName, itemId)
+            }
+            onRemovePreferredSku={handleRemovePreferredSku}
+            onAddItemToList={handleAddHistoryItemToList}
+            onRefreshObserverStatus={handleRefreshObserverStatus}
           />
         )}
       </main>
