@@ -5,6 +5,7 @@ import {
   findPreferredSkuCandidates,
   matchFromPurchaseHistory,
   mergePurchaseHistory,
+  mergeSyncedPurchaseHistory,
   normalizeIngredientSkuKey,
   parseWalmartOrdersCsv,
   parseWalmartOrdersHtml,
@@ -158,5 +159,79 @@ describe('walmartOrderHistory', () => {
 
     const candidates = findPreferredSkuCandidates('unsalted butter', history);
     expect(candidates.map((c) => c.walmartItemId)).toEqual(['17777211', '11111111']);
+  });
+
+  it('deduplicates re-scanned orders and /my-items idempotently, skips recommendation carousels, and heals legacy inflated counts', () => {
+    const order1Html = `
+      <html><body>
+        <header><a href="/ip/Header-Promo-Shoes/99988877">Header Promo Shoes</a></header>
+        <script id="__NEXT_DATA__" type="application/json">
+          {
+            "props": {
+              "pageProps": {
+                "order": {
+                  "orderId": "20001111111111",
+                  "items": [
+                    { "usItemId": "17777211", "name": "Kerrygold Pure Irish Unsalted Butter, 8 oz" },
+                    { "usItemId": "19909572", "name": "2 Pack Leather 3 Ring Binder" }
+                  ]
+                },
+                "recommendedCarousel": [
+                  { "usItemId": "18884270", "name": "Bocca Pointed Toe Heels" }
+                ]
+              }
+            }
+          }
+        </script>
+      </body></html>
+    `;
+    const order2Html = `
+      <html><body>
+        <script id="__NEXT_DATA__" type="application/json">
+          {
+            "props": {
+              "pageProps": {
+                "order": {
+                  "orderId": "20002222222222",
+                  "items": [
+                    { "usItemId": "17777211", "name": "Kerrygold Pure Irish Unsalted Butter, 8 oz" }
+                  ]
+                }
+              }
+            }
+          }
+        </script>
+      </body></html>
+    `;
+    const myItemsHtml = `
+      <html><body>
+        <a href="/ip/2-Pack-Leather-3-Ring-Binder/19909572">2 Pack Leather 3 Ring Binder</a>
+        <a href="/ip/Kerrygold-Unsalted-Butter/17777211">Kerrygold Pure Irish Unsalted Butter, 8 oz</a>
+      </body></html>
+    `;
+
+    const p1 = parseWalmartOrdersPageSinglePass(order1Html, '20001111111111');
+    // Skips header link and recommendedCarousel item
+    expect(p1.map((i) => i.walmartItemId).sort()).toEqual(['17777211', '19909572']);
+
+    const p2 = parseWalmartOrdersPageSinglePass(order2Html, '20002222222222');
+    const myItems = parseWalmartOrdersPageSinglePass(myItemsHtml, 'page:my-items');
+
+    // Start with a legacy pre-fix inflated record (47x, no orderIds)
+    let state: WalmartPurchaseItem[] = [
+      { walmartItemId: '19909572', productName: '2 Pack Leather 3 Ring Binder', purchaseCount: 47 },
+    ];
+
+    // Scan multiple times in a row — counts MUST stay exact (never inflate!)
+    for (let i = 0; i < 5; i += 1) {
+      state = mergeSyncedPurchaseHistory(state, p1);
+      state = mergeSyncedPurchaseHistory(state, p2);
+      state = mergeSyncedPurchaseHistory(state, myItems);
+    }
+
+    expect(state.find((i) => i.walmartItemId === '17777211')?.purchaseCount).toBe(2);
+    expect(state.find((i) => i.walmartItemId === '19909572')?.purchaseCount).toBe(1);
+    expect(state.find((i) => i.walmartItemId === '18884270')).toBeUndefined();
+    expect(state.find((i) => i.walmartItemId === '99988877')).toBeUndefined();
   });
 });

@@ -29,7 +29,7 @@ import {
 import { groupRecipesByProtein } from './domain/proteinClassifier';
 import type { WalmartFulfillment } from './domain/walmartCart';
 import {
-  mergePurchaseHistory,
+  mergeSyncedPurchaseHistory,
   normalizeIngredientSkuKey,
   type WalmartPurchaseItem,
 } from './domain/walmartOrderHistory';
@@ -196,7 +196,7 @@ export default function App() {
     if (!isChromeExtension()) return;
     const unsubItems = subscribeAutoSyncedWalmartOrders((incoming) => {
       if (incoming.length === 0) return;
-      setWalmartHistory((prev) => mergePurchaseHistory(prev, incoming));
+      setWalmartHistory((prev) => mergeSyncedPurchaseHistory(prev, incoming));
       setLastWalmartSyncAt(new Date().toISOString());
       setToast(
         `Synced ${incoming.length} Walmart item${incoming.length === 1 ? '' : 's'} from your order history`,
@@ -503,9 +503,30 @@ export default function App() {
 
   const handleImportWalmartHistory = (incoming: WalmartPurchaseItem[]) => {
     if (incoming.length === 0) return;
-    setWalmartHistory((prev) => mergePurchaseHistory(prev, incoming));
+    setWalmartHistory((prev) => mergeSyncedPurchaseHistory(prev, incoming));
     setLastWalmartSyncAt(new Date().toISOString());
     showToast(`Saved ${incoming.length} Walmart item${incoming.length === 1 ? '' : 's'} from your orders`);
+  };
+
+  const handleReplaceWalmartHistory = (freshItems: WalmartPurchaseItem[]) => {
+    setWalmartHistory(mergeSyncedPurchaseHistory([], freshItems));
+    setLastWalmartSyncAt(new Date().toISOString());
+    showToast(
+      `Rebuilt order history with ${freshItems.length} Walmart item${freshItems.length === 1 ? '' : 's'}`,
+    );
+  };
+
+  const handleResetWalmartCounts = () => {
+    setWalmartHistory((prev) =>
+      prev.map((item) => {
+        const realOrders = (item.orderIds ?? []).filter((id) => /^\d{8,24}$/.test(id));
+        return {
+          ...item,
+          purchaseCount: realOrders.length > 0 ? realOrders.length : 1,
+        };
+      }),
+    );
+    showToast('Reset purchase counts from verified orders');
   };
 
   const handleRemoveWalmartHistoryItem = (walmartItemId: string) => {
@@ -900,6 +921,8 @@ export default function App() {
             firebaseUser={firebaseUser}
             onSignInWithGoogle={handleGoogleSignIn}
             onImportHistory={handleImportWalmartHistory}
+            onReplaceHistory={handleReplaceWalmartHistory}
+            onResetCounts={handleResetWalmartCounts}
             onRemoveHistoryItem={handleRemoveWalmartHistoryItem}
             onClearHistory={handleClearWalmartHistory}
             onSetPreferredSku={(ingredientName, itemId) =>

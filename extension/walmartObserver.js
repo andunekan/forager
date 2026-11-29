@@ -1,15 +1,23 @@
 // Passive, privacy-first Walmart Order History observer for Forager.
 // Runs on walmart.com and only inspects /orders, /my-items, or /purchase-history
 // pages (including SPA route changes) to automatically save newly visible
-// purchased SKUs and publish live reading status to the Forager Side Panel.
+// purchased SKUs with exact order-ID deduplication so items are never over-counted.
 (() => {
   const PENDING_KEY = 'forager.pendingWalmartSync';
   const STATUS_KEY = 'forager.walmartObserverStatus';
   const SYNC_MESSAGE_TYPE = 'FORAGER_WALMART_AUTO_SYNC';
   const STATUS_MESSAGE_TYPE = 'FORAGER_WALMART_OBSERVER_STATUS';
 
-  const seenOnPage = new Set();
-  let lastTrackedUrl = '';
+  const REAL_ORDER_ID_RE = /^\d{8,24}$/;
+  const SKIP_JSON_KEY_RE =
+    /recommend|carousel|sponsor|adunit|adverts?|beacons?|trending|related|similar|recentlyviewed|browsing|upsell|crosssell|peoplealso|inspired|promoted|seo|breadcrumbs?|navigation|header|footer|savedforlater|wishlist|registry|typeahead|suggestions|cartitems?/i;
+  const EXCLUDED_DOM_SELECTOR =
+    'header, footer, nav, [data-testid*="carousel" i], [data-testid*="recommend" i], [data-testid*="sponsor" i], [data-testid*="ad-" i], [aria-label*="recommended" i], [aria-label*="sponsored" i], [aria-label*="carousel" i]';
+
+  // Keyed by `${sourceKey}:${itemId}` — persists across SPA route changes so
+  // frozen __NEXT_DATA__ or revisited orders are NEVER counted more than once.
+  const seenObservations = new Set();
+  let nextDataParsed = false;
   let debounceTimer = null;
 
   function isOrdersOrItemsPage(url) {
@@ -18,6 +26,18 @@
       return /^\/(orders|my-items|purchase-history)(\/|$)/i.test(parsed.pathname);
     } catch {
       return /\/(orders|my-items|purchase-history)(\/|$|\?)/i.test(url || '');
+    }
+  }
+
+  function getPageSourceKey(url) {
+    try {
+      const parsed = new URL(url);
+      const orderMatch = parsed.pathname.match(/^\/orders\/(\d{8,24})/i);
+      if (orderMatch) return orderMatch[1];
+      if (/^\/my-items/i.test(parsed.pathname)) return 'page:my-items';
+      return 'page:orders';
+    } catch {
+      return 'page:orders';
     }
   }
 
@@ -43,6 +63,26 @@
     return m ? m[1] : undefined;
   }
 
+  function computeCount(orderIds) {
+    const real = orderIds.filter((id) => REAL_ORDER_ID_RE.test(id));
+    return real.length > 0 ? real.length : 1;
+  }
+
+  function findEnclosingOrderId(el, fallbackSourceKey) {
+    if (REAL_ORDER_ID_RE.test(fallbackSourceKey)) return fallbackSourceKey;
+    let cur = el.parentElement;
+    for (let depth = 0; cur && depth < 7; depth += 1) {
+      const orderLink = cur.querySelector('a[href*="/orders/"]');
+      if (orderLink) {
+        const href = orderLink.getAttribute('href') || '';
+        const m = href.match(/\/orders\/(\d{8,24})/);
+        if (m) return m[1];
+      }
+      cur = cur.parentElement;
+    }
+    return fallbackSourceKey;
+  }
+
   function countOrderLinks() {
     const orderIds = new Set();
     document.querySelectorAll('a[href*="/orders/"]').forEach((anchor) => {
@@ -61,61 +101,103 @@
     return orderIds.size;
   }
 
-  function collectVisibleItems() {
+  function detectOrderIdOnObject(node) {
+    for (const key of ['orderId', 'displayId', 'groupId']) {
+      const val = node[key];
+      if (typeof val === 'string' && REAL_ORDER_ID_RE.test(val.trim())) {
+        return val.trim();
+      }
+    }
+    if (
+      typeof node.id === 'string' &&
+      REAL_ORDER_ID_RE.test(node.id.trim()) &&
+      ('items' in node || 'orderDate' in node || 'groups' in node || 'status' in node)
+    ) {
+      return node.id.trim();
+    }
+    return undefined;
+  }
+
+  function collectVisibleItems(pageSourceKey) {
     const byId = new Map();
 
-    const add = (id, name, qty, date) => {
+    const add = (id, name, sourceKey, date) => {
       if (!id || !name) return;
       const itemId = String(id).trim();
       const cleanName = String(name).replace(/\s+/g, ' ').trim();
       if (!/^\d{5,14}$/.test(itemId) || cleanName.length < 3) return;
+      const key = sourceKey || pageSourceKey;
       const prev = byId.get(itemId);
       if (!prev) {
+        const ids = [key];
         byId.set(itemId, {
           walmartItemId: itemId,
           productName: cleanName,
           packageLabel: extractPackage(cleanName),
-          purchaseCount: Math.max(1, parseInt(String(qty || 1), 10) || 1),
+          purchaseCount: computeCount(ids),
           lastPurchasedAt: typeof date === 'string' ? date : undefined,
+          orderIds: ids,
         });
-      } else if (cleanName.length > prev.productName.length) {
-        prev.productName = cleanName;
-        prev.packageLabel = prev.packageLabel || extractPackage(cleanName);
+      } else {
+        if (cleanName.length > prev.productName.length) {
+          prev.productName = cleanName;
+          prev.packageLabel = prev.packageLabel || extractPackage(cleanName);
+        }
+        if (!prev.orderIds.includes(key)) {
+          prev.orderIds.push(key);
+          prev.purchaseCount = computeCount(prev.orderIds);
+        }
+        if (typeof date === 'string' && !prev.lastPurchasedAt) {
+          prev.lastPurchasedAt = date;
+        }
       }
     };
 
-    const walk = (node) => {
-      if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node)) {
-        node.forEach(walk);
-        return;
-      }
-      const id = node.usItemId || node.itemId || node.catalogItemId || node.productId;
-      const name =
-        (typeof node.productName === 'string' && node.productName) ||
-        (typeof node.name === 'string' && node.name) ||
-        (node.productInfo && typeof node.productInfo.name === 'string'
-          ? node.productInfo.name
-          : '');
-      if (id && name) {
-        add(id, name, node.quantity || node.qty || 1, node.orderDate || node.lastPurchasedAt);
-      }
-      Object.values(node).forEach((val) => {
-        if (val && typeof val === 'object') walk(val);
-      });
-    };
+    // Next.js __NEXT_DATA__ is static from initial SSR load — parse it at most ONCE!
+    if (!nextDataParsed) {
+      nextDataParsed = true;
+      const nextScript = document.getElementById('__NEXT_DATA__');
+      if (nextScript && nextScript.textContent) {
+        const walk = (node, ctxOrderId, ctxDate) => {
+          if (!node || typeof node !== 'object') return;
+          if (Array.isArray(node)) {
+            node.forEach((child) => walk(child, ctxOrderId, ctxDate));
+            return;
+          }
+          const nextOrderId = detectOrderIdOnObject(node) || ctxOrderId;
+          const nextDate =
+            (typeof node.orderDate === 'string' && node.orderDate) ||
+            (typeof node.lastPurchasedAt === 'string' && node.lastPurchasedAt) ||
+            ctxDate;
 
-    const nextScript = document.getElementById('__NEXT_DATA__');
-    if (nextScript && nextScript.textContent) {
-      try {
-        walk(JSON.parse(nextScript.textContent));
-      } catch {
-        // Ignore non-JSON script content
+          const id = node.usItemId || node.itemId || node.catalogItemId || node.productId;
+          const name =
+            (typeof node.productName === 'string' && node.productName) ||
+            (typeof node.name === 'string' && node.name) ||
+            (node.productInfo && typeof node.productInfo.name === 'string'
+              ? node.productInfo.name
+              : '');
+          if (id && name) {
+            add(id, name, nextOrderId || pageSourceKey, nextDate);
+          }
+
+          Object.entries(node).forEach(([k, val]) => {
+            if (SKIP_JSON_KEY_RE.test(k)) return;
+            if (val && typeof val === 'object') walk(val, nextOrderId, nextDate);
+          });
+        };
+
+        try {
+          walk(JSON.parse(nextScript.textContent), undefined, undefined);
+        } catch {
+          // Ignore non-JSON script content
+        }
       }
     }
 
-    // Standard product links: /ip/<slug>/<id> or /ip/<id>
+    // Standard product links outside header/footer/nav/carousels/recommendations
     document.querySelectorAll('a[href*="/ip/"]').forEach((anchor) => {
+      if (anchor.closest(EXCLUDED_DOM_SELECTOR)) return;
       const href = anchor.getAttribute('href') || '';
       const withSlug = href.match(/\/ip\/([^/?#]+)\/(\d{5,14})/);
       const bareId = !withSlug ? href.match(/\/ip\/(\d{5,14})(?:[/?#]|$)/) : null;
@@ -131,19 +213,22 @@
         (imgAlt.length >= 4 && imgAlt) ||
         (withSlug ? slugToName(withSlug[1]) : '');
       if (rawName) {
-        add(itemId, rawName, 1);
+        const orderKey = findEnclosingOrderId(anchor, pageSourceKey);
+        add(itemId, rawName, orderKey);
       }
     });
 
-    // Elements tagged with Walmart item ID data attributes
+    // Elements tagged with Walmart item ID data attributes outside carousels/ads
     document.querySelectorAll('[data-item-id], [data-us-item-id]').forEach((el) => {
+      if (el.closest(EXCLUDED_DOM_SELECTOR)) return;
       const itemId = el.getAttribute('data-us-item-id') || el.getAttribute('data-item-id') || '';
       if (!/^\d{5,14}$/.test(itemId)) return;
       const imgAlt = el.querySelector('img')?.getAttribute('alt') || '';
       const heading = el.querySelector('h1,h2,h3,h4,a,span')?.textContent || '';
       const name = (imgAlt.length >= 4 ? imgAlt : heading).replace(/\s+/g, ' ').trim();
       if (name.length >= 4) {
-        add(itemId, name, 1);
+        const orderKey = findEnclosingOrderId(el, pageSourceKey);
+        add(itemId, name, orderKey);
       }
     });
 
@@ -171,11 +256,6 @@
     const currentUrl = window.location.href;
     if (!isOrdersOrItemsPage(currentUrl)) return;
 
-    if (currentUrl !== lastTrackedUrl) {
-      lastTrackedUrl = currentUrl;
-      seenOnPage.clear();
-    }
-
     if (isVerificationGate()) {
       await publishStatus({
         state: 'verification_gate',
@@ -189,14 +269,27 @@
       return;
     }
 
-    const allItems = collectVisibleItems();
+    const pageSourceKey = getPageSourceKey(currentUrl);
+    const allItems = collectVisibleItems(pageSourceKey);
     const orderLinksCount = countOrderLinks();
-    const freshItems = allItems.filter((item) => !seenOnPage.has(item.walmartItemId));
+
+    // Only send items that have at least one unseen (orderKey, itemId) observation
+    const freshItems = [];
+    for (const item of allItems) {
+      const ids = Array.isArray(item.orderIds) && item.orderIds.length > 0 ? item.orderIds : [pageSourceKey];
+      const newIds = ids.filter((oid) => !seenObservations.has(`${oid}:${item.walmartItemId}`));
+      if (newIds.length > 0) {
+        newIds.forEach((oid) => seenObservations.add(`${oid}:${item.walmartItemId}`));
+        freshItems.push({
+          ...item,
+          orderIds: ids,
+          purchaseCount: computeCount(ids),
+        });
+      }
+    }
 
     if (freshItems.length > 0) {
-      freshItems.forEach((item) => seenOnPage.add(item.walmartItemId));
-
-      // Persist in chrome.storage.local in case the Forager Side Panel isn't open right now
+      // Merge idempotently into chrome.storage.local via orderIds union
       try {
         if (chrome.storage && chrome.storage.local) {
           const stored = await chrome.storage.local.get([PENDING_KEY]);
@@ -210,13 +303,20 @@
             if (!prev) {
               map.set(item.walmartItemId, item);
             } else {
+              const mergedIds = Array.from(
+                new Set([
+                  ...(Array.isArray(prev.orderIds) ? prev.orderIds : []),
+                  ...(Array.isArray(item.orderIds) ? item.orderIds : []),
+                ]),
+              );
               map.set(item.walmartItemId, {
                 ...prev,
                 productName:
                   item.productName.length > prev.productName.length
                     ? item.productName
                     : prev.productName,
-                purchaseCount: (prev.purchaseCount || 1) + (item.purchaseCount || 1),
+                orderIds: mergedIds,
+                purchaseCount: computeCount(mergedIds),
               });
             }
           });

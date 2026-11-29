@@ -43,6 +43,8 @@ export interface WalmartOrdersViewProps {
   firebaseUser: FirebaseUserSummary | null;
   onSignInWithGoogle: () => Promise<void>;
   onImportHistory: (items: WalmartPurchaseItem[]) => void;
+  onReplaceHistory?: (items: WalmartPurchaseItem[]) => void;
+  onResetCounts?: () => void;
   onRemoveHistoryItem: (walmartItemId: string) => void;
   onClearHistory: () => void;
   onSetPreferredSku: (ingredientName: string, itemId: string) => void;
@@ -101,6 +103,8 @@ export function WalmartOrdersView({
   firebaseUser,
   onSignInWithGoogle,
   onImportHistory,
+  onReplaceHistory,
+  onResetCounts,
   onRemoveHistoryItem,
   onClearHistory,
   onSetPreferredSku,
@@ -244,13 +248,21 @@ export function WalmartOrdersView({
     };
   }, [inExtension, observerStatus, lastSyncedAt, purchaseHistory.length]);
 
-  const handleScanNow = async () => {
+  const handleScanNow = async (replaceExisting = false) => {
     setSyncing(true);
-    setFeedback('Scanning your Walmart order history and Buy It Again items…');
+    setFeedback(
+      replaceExisting
+        ? 'Rebuilding Walmart order history from scratch…'
+        : 'Scanning your Walmart order history and Buy It Again items…',
+    );
     try {
       const result = await syncFullWalmartOrderHistory();
       if (result.items.length > 0) {
-        onImportHistory(result.items);
+        if (replaceExisting && onReplaceHistory) {
+          onReplaceHistory(result.items);
+        } else {
+          onImportHistory(result.items);
+        }
       }
       if (result.stoppedByVerification) {
         setFeedback(
@@ -258,7 +270,7 @@ export function WalmartOrdersView({
         );
       } else if (result.items.length > 0) {
         setFeedback(
-          `Synced ${result.items.length} item${result.items.length === 1 ? '' : 's'} across ${result.pagesScanned} Walmart page${result.pagesScanned === 1 ? '' : 's'}.`,
+          `${replaceExisting ? 'Rebuilt' : 'Synced'} ${result.items.length} item${result.items.length === 1 ? '' : 's'} across ${result.pagesScanned} Walmart page${result.pagesScanned === 1 ? '' : 's'}.`,
         );
       } else {
         setFeedback(
@@ -371,11 +383,21 @@ export function WalmartOrdersView({
                 type="button"
                 className="btn btn-sage btn-sm"
                 disabled={syncing}
-                onClick={() => void handleScanNow()}
+                onClick={() => void handleScanNow(false)}
               >
                 <RefreshCw size={13} />
                 {syncing ? 'Scanning…' : 'Scan order history'}
               </button>
+              {purchaseHistory.length > 0 && onReplaceHistory && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={syncing}
+                  onClick={() => void handleScanNow(true)}
+                >
+                  Reset &amp; rescan
+                </button>
+              )}
               {onRefreshObserverStatus && (
                 <button
                   type="button"
@@ -775,9 +797,16 @@ export function WalmartOrdersView({
             </button>
 
             {purchaseHistory.length > 0 && (
-              <button type="button" className="btn btn-ghost btn-sm" onClick={onClearHistory}>
-                Clear saved history
-              </button>
+              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                {onResetCounts && (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={onResetCounts}>
+                    Reset counts
+                  </button>
+                )}
+                <button type="button" className="btn btn-ghost btn-sm" onClick={onClearHistory}>
+                  Clear saved history
+                </button>
+              </div>
             )}
           </div>
         </div>

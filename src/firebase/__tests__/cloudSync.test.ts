@@ -78,9 +78,18 @@ describe('cloudSync', () => {
     expect(merged.recipes.some((r) => r.id === 'r-local')).toBe(true);
     expect(merged.recipes.some((r) => r.id === 'r-cloud')).toBe(true);
 
-    // Combines Walmart purchase history without losing either side
+    // Combines Walmart purchase history idempotently (never doubles on reload)
     expect(merged.walmartHistory).toHaveLength(2);
-    expect(merged.walmartHistory.find((i) => i.walmartItemId === '10291641')?.purchaseCount).toBe(5);
+    expect(merged.walmartHistory.find((i) => i.walmartItemId === '10291641')?.purchaseCount).toBe(3);
+
+    // Re-merging an already synced state must be strictly idempotent
+    const mergedAgain = mergeLocalAndCloudState(merged, merged);
+    expect(
+      mergedAgain.walmartHistory.find((i) => i.walmartItemId === '10291641')?.purchaseCount,
+    ).toBe(3);
+    expect(
+      mergedAgain.walmartHistory.find((i) => i.walmartItemId === '17777211')?.purchaseCount,
+    ).toBe(4);
 
     // Combines linked IDs and preserves non-empty store ID
     expect(merged.walmartItemIds['gro-milk-cup']).toBe('10450114');

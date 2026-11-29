@@ -1,7 +1,7 @@
 import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
 import type { WalmartFulfillment } from '../domain/walmartCart';
 import {
-  mergePurchaseHistory,
+  mergeSyncedPurchaseHistory,
   type WalmartPurchaseItem,
 } from '../domain/walmartOrderHistory';
 import type { GroceryItem, PlannedMeal, Recipe } from '../types/recipe';
@@ -64,8 +64,8 @@ export function mergeLocalAndCloudState(
     extraMap.set(item.id, item);
   }
 
-  // Merge Walmart purchase history without losing items from either device
-  const mergedHistory = mergePurchaseHistory(cloud.walmartHistory, local.walmartHistory);
+  // Merge Walmart purchase history idempotently (never double counts on reload)
+  const mergedHistory = mergeSyncedPurchaseHistory(cloud.walmartHistory, local.walmartHistory);
 
   // Prefer cloud plan when cloud is newer and non-empty; otherwise keep local plan
   const cloudNewer =

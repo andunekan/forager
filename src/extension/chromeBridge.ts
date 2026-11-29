@@ -1,6 +1,7 @@
 import { parseRecipeFromHtml } from '../domain/importers';
 import {
   mergePurchaseHistory,
+  mergeSyncedPurchaseHistory,
   parseWalmartOrdersHtml,
   parseWalmartOrdersPageSinglePass,
   type WalmartPurchaseItem,
@@ -240,7 +241,10 @@ export async function syncFullWalmartOrderHistory(options?: {
       args: [maxOrders],
       func: async (orderLimit: number) => {
         const currentHtml = document.documentElement.outerHTML;
-        const pagesHtml: string[] = [currentHtml];
+        const currentPath = window.location.pathname || '/orders';
+        const pages: Array<{ path: string; html: string }> = [
+          { path: currentPath, html: currentHtml },
+        ];
         let stoppedByVerification = false;
 
         const isVerificationGate = (html: string, url: string) =>
@@ -249,7 +253,7 @@ export async function syncFullWalmartOrderHistory(options?: {
           );
 
         if (isVerificationGate(currentHtml, window.location.href)) {
-          return { pagesHtml: [], stoppedByVerification: true };
+          return { pages: [], stoppedByVerification: true };
         }
 
         // Collect recent order detail paths visible on the page
@@ -269,11 +273,11 @@ export async function syncFullWalmartOrderHistory(options?: {
 
         // Fetch Buy It Again (/my-items) + recent individual order detail pages
         const targets: string[] = [];
-        if (!window.location.pathname.startsWith('/my-items')) {
+        if (!currentPath.startsWith('/my-items')) {
           targets.push('/my-items');
         }
         for (const path of Array.from(orderPaths).slice(0, orderLimit)) {
-          if (path !== window.location.pathname) {
+          if (path !== currentPath) {
             targets.push(path);
           }
         }
@@ -295,7 +299,7 @@ export async function syncFullWalmartOrderHistory(options?: {
               break;
             }
             if (html.length > 500) {
-              pagesHtml.push(html);
+              pages.push({ path, html });
             }
           } catch {
             // Stop gracefully on network interruption
@@ -303,11 +307,18 @@ export async function syncFullWalmartOrderHistory(options?: {
           }
         }
 
-        return { pagesHtml, stoppedByVerification };
+        return { pages, stoppedByVerification };
       },
     });
 
-    const payload = results[0]?.result;
+    const payload = results[0]?.result as
+      | {
+          pages?: Array<{ path: string; html: string }>;
+          pagesHtml?: string[];
+          stoppedByVerification: boolean;
+        }
+      | undefined;
+
     if (!payload) {
       return {
         items: [],
@@ -317,16 +328,35 @@ export async function syncFullWalmartOrderHistory(options?: {
       };
     }
 
+    const deriveSourceKey = (path: string): string => {
+      const orderMatch = path.match(/\/orders\/(\d{8,24})/i);
+      if (orderMatch) return orderMatch[1];
+      if (/\/my-items/i.test(path)) return 'page:my-items';
+      return 'page:orders';
+    };
+
     let merged: WalmartPurchaseItem[] = [];
-    for (const html of payload.pagesHtml) {
-      const pageItems = parseWalmartOrdersPageSinglePass(html);
-      merged = mergePurchaseHistory(merged, pageItems);
+    let pagesScanned = 0;
+
+    if (Array.isArray(payload.pages)) {
+      pagesScanned = payload.pages.length;
+      for (const page of payload.pages) {
+        const sourceKey = deriveSourceKey(page.path);
+        const pageItems = parseWalmartOrdersPageSinglePass(page.html, sourceKey);
+        merged = mergeSyncedPurchaseHistory(merged, pageItems);
+      }
+    } else if (Array.isArray(payload.pagesHtml)) {
+      pagesScanned = payload.pagesHtml.length;
+      for (const html of payload.pagesHtml) {
+        const pageItems = parseWalmartOrdersPageSinglePass(html);
+        merged = mergePurchaseHistory(merged, pageItems);
+      }
     }
 
     if (merged.length === 0) {
       return {
         items: [],
-        pagesScanned: payload.pagesHtml.length,
+        pagesScanned,
         stoppedByVerification: payload.stoppedByVerification,
         error: payload.stoppedByVerification
           ? 'Walmart asked for human verification — complete it in your Walmart tab, scroll your orders, and scan again.'
@@ -336,7 +366,7 @@ export async function syncFullWalmartOrderHistory(options?: {
 
     return {
       items: merged,
-      pagesScanned: payload.pagesHtml.length,
+      pagesScanned,
       stoppedByVerification: payload.stoppedByVerification,
     };
   } catch {

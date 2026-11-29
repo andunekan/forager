@@ -6,6 +6,8 @@ export interface WalmartPurchaseItem {
   packageLabel?: string;
   purchaseCount: number;
   lastPurchasedAt?: string;
+  /** Distinct Walmart order IDs (or page source keys) where this SKU was observed. */
+  orderIds?: string[];
 }
 
 const MATCH_STOP_WORDS = new Set([
@@ -149,39 +151,101 @@ function extractPackageFromName(name: string): string | undefined {
   return match ? match[1] : undefined;
 }
 
-export function mergePurchaseHistory(
+const REAL_ORDER_ID_RE = /^\d{8,24}$/;
+
+const SKIP_JSON_KEY_RE =
+  /recommend|carousel|sponsor|adunit|adverts?|beacons?|trending|related|similar|recentlyviewed|browsing|upsell|crosssell|peoplealso|inspired|promoted|seo|breadcrumbs?|navigation|header|footer|savedforlater|wishlist|registry|typeahead|suggestions|cartitems?/i;
+
+function normalizeOrderIds(orderIds?: string[]): string[] {
+  if (!Array.isArray(orderIds) || orderIds.length === 0) return [];
+  const unique = new Set<string>();
+  for (const id of orderIds) {
+    if (typeof id === 'string' && id.trim()) {
+      unique.add(id.trim());
+    }
+  }
+  return Array.from(unique);
+}
+
+function computePurchaseCountFromOrderIds(orderIds: string[], fallbackCount: number): number {
+  const realOrders = orderIds.filter((id) => REAL_ORDER_ID_RE.test(id));
+  if (realOrders.length > 0) return realOrders.length;
+  if (orderIds.length > 0) return 1;
+  return Math.max(1, fallbackCount || 1);
+}
+
+function mergeTwoItems(
+  prev: WalmartPurchaseItem,
+  incoming: WalmartPurchaseItem,
+  idempotentWhenNoOrderIds: boolean,
+): WalmartPurchaseItem {
+  const cleanName = incoming.productName.trim();
+  const bestName = cleanName.length > prev.productName.length ? cleanName : prev.productName;
+  const prevIds = normalizeOrderIds(prev.orderIds);
+  const nextIds = normalizeOrderIds(incoming.orderIds);
+  const mergedIds = normalizeOrderIds([...prevIds, ...nextIds]);
+
+  let purchaseCount: number;
+  if (mergedIds.length > 0) {
+    // Exact order-ID-backed count — re-scanning the same order or page is strictly idempotent
+    purchaseCount = computePurchaseCountFromOrderIds(mergedIds, 1);
+  } else if (idempotentWhenNoOrderIds) {
+    // Cloud/device sync without orderIds must be idempotent (never double on reload)
+    purchaseCount = Math.max(prev.purchaseCount || 1, incoming.purchaseCount || 1);
+  } else {
+    // Manual CSV/JSON import with duplicate rows without orderIds adds quantities
+    purchaseCount = (prev.purchaseCount || 1) + Math.max(1, incoming.purchaseCount || 1);
+  }
+
+  return {
+    walmartItemId: prev.walmartItemId,
+    productName: bestName,
+    packageLabel: prev.packageLabel ?? incoming.packageLabel ?? extractPackageFromName(bestName),
+    purchaseCount,
+    lastPurchasedAt: incoming.lastPurchasedAt || prev.lastPurchasedAt,
+    orderIds: mergedIds.length > 0 ? mergedIds : undefined,
+  };
+}
+
+function mergeHistoryCore(
   existing: WalmartPurchaseItem[],
   incoming: WalmartPurchaseItem[],
+  idempotentWhenNoOrderIds: boolean,
 ): WalmartPurchaseItem[] {
   const map = new Map<string, WalmartPurchaseItem>();
 
   for (const item of existing) {
     if (!item.walmartItemId) continue;
-    map.set(item.walmartItemId, { ...item });
+    const ids = normalizeOrderIds(item.orderIds);
+    map.set(item.walmartItemId, {
+      ...item,
+      purchaseCount:
+        ids.length > 0
+          ? computePurchaseCountFromOrderIds(ids, item.purchaseCount)
+          : Math.max(1, item.purchaseCount || 1),
+      orderIds: ids.length > 0 ? ids : undefined,
+    });
   }
 
   for (const item of incoming) {
     if (!item.walmartItemId) continue;
     const prev = map.get(item.walmartItemId);
     const cleanName = item.productName.trim();
+    const ids = normalizeOrderIds(item.orderIds);
     if (!prev) {
       map.set(item.walmartItemId, {
         walmartItemId: item.walmartItemId,
         productName: cleanName || `Walmart item #${item.walmartItemId}`,
         packageLabel: item.packageLabel ?? extractPackageFromName(cleanName),
-        purchaseCount: Math.max(1, item.purchaseCount || 1),
+        purchaseCount:
+          ids.length > 0
+            ? computePurchaseCountFromOrderIds(ids, item.purchaseCount)
+            : Math.max(1, item.purchaseCount || 1),
         lastPurchasedAt: item.lastPurchasedAt,
+        orderIds: ids.length > 0 ? ids : undefined,
       });
     } else {
-      const bestName =
-        cleanName.length > prev.productName.length ? cleanName : prev.productName;
-      map.set(item.walmartItemId, {
-        walmartItemId: prev.walmartItemId,
-        productName: bestName,
-        packageLabel: prev.packageLabel ?? item.packageLabel ?? extractPackageFromName(bestName),
-        purchaseCount: prev.purchaseCount + Math.max(1, item.purchaseCount || 1),
-        lastPurchasedAt: item.lastPurchasedAt || prev.lastPurchasedAt,
-      });
+      map.set(item.walmartItemId, mergeTwoItems(prev, item, idempotentWhenNoOrderIds));
     }
   }
 
@@ -191,15 +255,66 @@ export function mergePurchaseHistory(
   });
 }
 
-function collectFromJsonNode(node: unknown, out: WalmartPurchaseItem[]): void {
+export function mergePurchaseHistory(
+  existing: WalmartPurchaseItem[],
+  incoming: WalmartPurchaseItem[],
+): WalmartPurchaseItem[] {
+  return mergeHistoryCore(existing, incoming, false);
+}
+
+/**
+ * Strictly idempotent merge used for Cloud Sync, passive Walmart tab observation,
+ * and repeated guided scans so re-reading the same pages or reloading the app
+ * never inflates purchase frequency.
+ */
+export function mergeSyncedPurchaseHistory(
+  existing: WalmartPurchaseItem[],
+  incoming: WalmartPurchaseItem[],
+): WalmartPurchaseItem[] {
+  return mergeHistoryCore(existing, incoming, true);
+}
+
+interface JsonWalkContext {
+  orderId?: string;
+  orderDate?: string;
+}
+
+function detectOrderIdOnObject(obj: Record<string, unknown>): string | undefined {
+  for (const key of ['orderId', 'displayId', 'groupId']) {
+    const val = obj[key];
+    if (typeof val === 'string' && REAL_ORDER_ID_RE.test(val.trim())) {
+      return val.trim();
+    }
+  }
+  if (
+    typeof obj.id === 'string' &&
+    REAL_ORDER_ID_RE.test(obj.id.trim()) &&
+    ('items' in obj || 'orderDate' in obj || 'groups' in obj || 'status' in obj)
+  ) {
+    return obj.id.trim();
+  }
+  return undefined;
+}
+
+function collectFromJsonNode(
+  node: unknown,
+  out: WalmartPurchaseItem[],
+  context: JsonWalkContext = {},
+): void {
   if (!node) return;
   if (Array.isArray(node)) {
-    for (const child of node) collectFromJsonNode(child, out);
+    for (const child of node) collectFromJsonNode(child, out, context);
     return;
   }
   if (typeof node !== 'object') return;
 
   const obj = node as Record<string, unknown>;
+  const nextOrderId = detectOrderIdOnObject(obj) ?? context.orderId;
+  const nextOrderDate =
+    (typeof obj.orderDate === 'string' && obj.orderDate) ||
+    (typeof obj.lastPurchasedAt === 'string' && obj.lastPurchasedAt) ||
+    context.orderDate;
+
   const idCandidate =
     obj.walmartItemId ??
     obj.usItemId ??
@@ -222,12 +337,15 @@ function collectFromJsonNode(node: unknown, out: WalmartPurchaseItem[]): void {
       : '');
 
   if (itemId && rawName && rawName.trim().length >= 3) {
-    const qtyRaw = obj.purchaseCount ?? obj.quantity ?? obj.qty ?? 1;
-    const qty = Math.max(1, parseInt(String(qtyRaw), 10) || 1);
-    const dateVal =
-      (typeof obj.lastPurchasedAt === 'string' && obj.lastPurchasedAt) ||
-      (typeof obj.orderDate === 'string' && obj.orderDate) ||
-      undefined;
+    const explicitPurchaseCount =
+      typeof obj.purchaseCount === 'number' || typeof obj.purchaseCount === 'string'
+        ? Math.max(1, parseInt(String(obj.purchaseCount), 10) || 1)
+        : 1;
+    const itemOrderIds = Array.isArray(obj.orderIds)
+      ? normalizeOrderIds(obj.orderIds as string[])
+      : nextOrderId
+        ? [nextOrderId]
+        : undefined;
 
     out.push({
       walmartItemId: itemId,
@@ -236,14 +354,19 @@ function collectFromJsonNode(node: unknown, out: WalmartPurchaseItem[]): void {
         typeof obj.packageLabel === 'string'
           ? obj.packageLabel
           : extractPackageFromName(rawName),
-      purchaseCount: qty,
-      lastPurchasedAt: dateVal,
+      purchaseCount:
+        itemOrderIds && itemOrderIds.length > 0
+          ? computePurchaseCountFromOrderIds(itemOrderIds, explicitPurchaseCount)
+          : explicitPurchaseCount,
+      lastPurchasedAt: nextOrderDate,
+      orderIds: itemOrderIds,
     });
   }
 
-  for (const val of Object.values(obj)) {
+  for (const [key, val] of Object.entries(obj)) {
+    if (SKIP_JSON_KEY_RE.test(key)) continue;
     if (val && typeof val === 'object') {
-      collectFromJsonNode(val, out);
+      collectFromJsonNode(val, out, { orderId: nextOrderId, orderDate: nextOrderDate });
     }
   }
 }
@@ -321,8 +444,9 @@ export function extractWalmartOrderLinks(html: string): string[] {
   return Array.from(orderIds).map((id) => `/orders/${id}`);
 }
 
-function extractRawItemsFromHtml(html: string): WalmartPurchaseItem[] {
+function extractRawItemsFromHtml(html: string, sourceKey?: string): WalmartPurchaseItem[] {
   const collected: WalmartPurchaseItem[] = [];
+  const defaultOrderId = sourceKey && REAL_ORDER_ID_RE.test(sourceKey) ? sourceKey : undefined;
 
   // 1. Extract from Walmart's Next.js embedded state (__NEXT_DATA__)
   const nextDataRegex = /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/gi;
@@ -330,17 +454,22 @@ function extractRawItemsFromHtml(html: string): WalmartPurchaseItem[] {
   while ((scriptMatch = nextDataRegex.exec(html)) !== null) {
     try {
       const json = JSON.parse(scriptMatch[1].trim());
-      collectFromJsonNode(json, collected);
+      collectFromJsonNode(json, collected, { orderId: defaultOrderId });
     } catch {
       // Ignore invalid JSON script blocks
     }
   }
 
-  // 2. Extract from standard /ip/<slug>/<id> product anchor links
+  // 2. Extract from standard /ip/<slug>/<id> product anchor links outside chrome/nav chrome
+  const strippedHtml = html
+    .replace(/<header\b[\s\S]*?<\/header>/gi, ' ')
+    .replace(/<footer\b[\s\S]*?<\/footer>/gi, ' ')
+    .replace(/<nav\b[\s\S]*?<\/nav>/gi, ' ');
+
   const anchorRegex =
     /<a\b[^>]*href=["']([^"']*\/ip\/([^"'/?#]+)\/(\d{5,14})[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
   let anchorMatch: RegExpExecArray | null;
-  while ((anchorMatch = anchorRegex.exec(html)) !== null) {
+  while ((anchorMatch = anchorRegex.exec(strippedHtml)) !== null) {
     const slug = anchorMatch[2];
     const itemId = anchorMatch[3];
     const innerText = anchorMatch[4]
@@ -358,6 +487,7 @@ function extractRawItemsFromHtml(html: string): WalmartPurchaseItem[] {
         productName,
         packageLabel: extractPackageFromName(productName),
         purchaseCount: 1,
+        orderIds: sourceKey ? [sourceKey] : undefined,
       });
     }
   }
@@ -368,29 +498,48 @@ function extractRawItemsFromHtml(html: string): WalmartPurchaseItem[] {
 /**
  * Parses a single Walmart page (e.g. one order detail page or one /my-items page)
  * and deduplicates repeated DOM/JSON occurrences of the same SKU within that page
- * so a single order does not over-count purchase frequency.
+ * while preserving exact distinct orderIds so re-scanning never inflates counts.
  */
-export function parseWalmartOrdersPageSinglePass(html: string): WalmartPurchaseItem[] {
-  const collected = extractRawItemsFromHtml(html);
+export function parseWalmartOrdersPageSinglePass(
+  html: string,
+  sourceKey?: string,
+): WalmartPurchaseItem[] {
+  const collected = extractRawItemsFromHtml(html, sourceKey);
   const byId = new Map<string, WalmartPurchaseItem>();
 
   for (const item of collected) {
     if (!item.walmartItemId) continue;
+    const itemIds = normalizeOrderIds(
+      item.orderIds && item.orderIds.length > 0
+        ? item.orderIds
+        : sourceKey
+          ? [sourceKey]
+          : undefined,
+    );
     const prev = byId.get(item.walmartItemId);
     if (!prev) {
       byId.set(item.walmartItemId, {
         ...item,
-        purchaseCount: Math.max(1, item.purchaseCount || 1),
+        purchaseCount:
+          itemIds.length > 0
+            ? computePurchaseCountFromOrderIds(itemIds, item.purchaseCount)
+            : Math.max(1, item.purchaseCount || 1),
+        orderIds: itemIds.length > 0 ? itemIds : undefined,
       });
     } else {
       const bestName =
         item.productName.length > prev.productName.length ? item.productName : prev.productName;
+      const mergedIds = normalizeOrderIds([...(prev.orderIds ?? []), ...itemIds]);
       byId.set(item.walmartItemId, {
         walmartItemId: prev.walmartItemId,
         productName: bestName,
         packageLabel: prev.packageLabel ?? item.packageLabel ?? extractPackageFromName(bestName),
-        purchaseCount: Math.max(prev.purchaseCount, item.purchaseCount || 1),
+        purchaseCount:
+          mergedIds.length > 0
+            ? computePurchaseCountFromOrderIds(mergedIds, 1)
+            : Math.max(prev.purchaseCount, item.purchaseCount || 1),
         lastPurchasedAt: item.lastPurchasedAt || prev.lastPurchasedAt,
+        orderIds: mergedIds.length > 0 ? mergedIds : undefined,
       });
     }
   }
