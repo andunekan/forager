@@ -6,6 +6,11 @@ import {
   parseWalmartOrdersPageSinglePass,
   type WalmartPurchaseItem,
 } from '../domain/walmartOrderHistory';
+import {
+  extractWalmartOrderIdFromUrl,
+  isRealWalmartOrderId,
+  type DiscoveredWalmartOrder,
+} from '../domain/walmartOrderQueue';
 import type { Recipe } from '../types/recipe';
 
 interface ChromeTab {
@@ -39,6 +44,10 @@ interface ChromeApi {
       url?: string;
     }) => Promise<ChromeTab[]>;
     create: (createProperties: { url: string; active?: boolean }) => Promise<ChromeTab>;
+    update?: (
+      tabId: number,
+      updateProperties: { url?: string; active?: boolean },
+    ) => Promise<ChromeTab>;
     onActivated?: {
       addListener: (fn: () => void) => void;
       removeListener: (fn: () => void) => void;
@@ -61,6 +70,8 @@ export const PENDING_WALMART_SYNC_KEY = 'forager.pendingWalmartSync';
 export const WALMART_AUTO_SYNC_MESSAGE = 'FORAGER_WALMART_AUTO_SYNC';
 export const WALMART_OBSERVER_STATUS_KEY = 'forager.walmartObserverStatus';
 export const WALMART_OBSERVER_STATUS_MESSAGE = 'FORAGER_WALMART_OBSERVER_STATUS';
+export const WALMART_DISCOVERED_ORDERS_KEY = 'forager.walmartDiscoveredOrders';
+export const WALMART_SCANNED_ORDERS_KEY = 'forager.walmartScannedOrderIds';
 
 export interface WalmartObserverStatus {
   state: 'captured' | 'watching' | 'verification_gate' | 'idle';
@@ -69,6 +80,10 @@ export interface WalmartObserverStatus {
   visibleItemCount: number;
   newItemCount?: number;
   orderLinksCount?: number;
+  discoveredOrders?: DiscoveredWalmartOrder[];
+  scannedOrderIds?: string[];
+  activeOrderId?: string;
+  completedOrderId?: string;
   updatedAt?: string;
   activeTabUrl?: string;
   onWalmartOrdersPage?: boolean;
@@ -89,6 +104,48 @@ export async function openExtensionFullTab(): Promise<void> {
   await api.tabs.create({ url: api.runtime.getURL('index.html'), active: true });
 }
 
+/**
+ * Navigates the user's open Walmart tab in-place (avoiding tab proliferation
+ * while stepping through orders), falling back to opening a new tab if none is open.
+ */
+export async function navigateWalmartTab(url: string): Promise<boolean> {
+  const api = getChromeApi();
+  if (api?.tabs) {
+    try {
+      if (api.tabs.update && api.tabs.query) {
+        const activeTabs = await api.tabs.query({ active: true, currentWindow: true });
+        let targetTab = activeTabs.find(
+          (t) => t.id !== undefined && t.url && /https?:\/\/(?:www\.)?walmart\.com/i.test(t.url),
+        );
+        if (!targetTab) {
+          const walmartTabs = await api.tabs.query({ url: 'https://www.walmart.com/*' });
+          targetTab =
+            walmartTabs.find((t) => t.id !== undefined && /\/(orders|my-items)/i.test(t.url || '')) ??
+            walmartTabs.find((t) => t.id !== undefined);
+        }
+        if (targetTab?.id !== undefined) {
+          await api.tabs.update(targetTab.id, { url, active: true });
+          return true;
+        }
+      }
+      if (api.tabs.create) {
+        await api.tabs.create({ url, active: true });
+        return true;
+      }
+    } catch {
+      if (api.tabs.create) {
+        await api.tabs.create({ url, active: true });
+        return true;
+      }
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+  return false;
+}
+
 export async function openWalmartOrdersTab(): Promise<void> {
   const api = getChromeApi();
   const url = 'https://www.walmart.com/orders';
@@ -97,6 +154,15 @@ export async function openWalmartOrdersTab(): Promise<void> {
   } else if (typeof window !== 'undefined') {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
+}
+
+export async function returnToWalmartOrdersList(): Promise<boolean> {
+  return navigateWalmartTab('https://www.walmart.com/orders');
+}
+
+export async function openWalmartOrderInTab(orderId: string): Promise<boolean> {
+  if (!isRealWalmartOrderId(orderId)) return false;
+  return navigateWalmartTab(`https://www.walmart.com/orders/${orderId.trim()}`);
 }
 
 export async function importRecipeFromActiveTab(): Promise<{
@@ -192,6 +258,8 @@ export interface FullWalmartSyncResult {
   items: WalmartPurchaseItem[];
   pagesScanned: number;
   stoppedByVerification: boolean;
+  discoveredOrders?: DiscoveredWalmartOrder[];
+  scannedOrderIds?: string[];
   error?: string;
 }
 
@@ -253,22 +321,30 @@ export async function syncFullWalmartOrderHistory(options?: {
           );
 
         if (isVerificationGate(currentHtml, window.location.href)) {
-          return { pages: [], stoppedByVerification: true };
+          return { pages: [], discoveredOrderIds: [], stoppedByVerification: true };
         }
 
         // Collect recent order detail paths visible on the page
         const orderPaths = new Set<string>();
+        const discoveredOrderIds = new Set<string>();
+        const currentOrderMatch = currentPath.match(/\/orders\/(\d{8,24})/i);
+        if (currentOrderMatch) discoveredOrderIds.add(currentOrderMatch[1]);
+
         document.querySelectorAll('a[href*="/orders/"]').forEach((a) => {
           const href = a.getAttribute('href') || '';
-          const m = href.match(/\/orders\/(\d{10,22})/);
-          if (m) orderPaths.add(`/orders/${m[1]}`);
+          const m = href.match(/\/orders\/(\d{8,24})/);
+          if (m) {
+            orderPaths.add(`/orders/${m[1]}`);
+            discoveredOrderIds.add(m[1]);
+          }
         });
 
         const nextData = document.getElementById('__NEXT_DATA__')?.textContent || '';
-        const idRe = /"(?:orderId|displayId|groupId)"\s*:\s*"(\d{10,22})"/g;
+        const idRe = /"(?:orderId|displayId|groupId)"\s*:\s*"(\d{10,24})"/g;
         let idMatch: RegExpExecArray | null;
         while ((idMatch = idRe.exec(nextData)) !== null) {
           orderPaths.add(`/orders/${idMatch[1]}`);
+          discoveredOrderIds.add(idMatch[1]);
         }
 
         // Fetch Buy It Again (/my-items) + recent individual order detail pages
@@ -307,7 +383,11 @@ export async function syncFullWalmartOrderHistory(options?: {
           }
         }
 
-        return { pages, stoppedByVerification };
+        return {
+          pages,
+          discoveredOrderIds: Array.from(discoveredOrderIds),
+          stoppedByVerification,
+        };
       },
     });
 
@@ -315,6 +395,7 @@ export async function syncFullWalmartOrderHistory(options?: {
       | {
           pages?: Array<{ path: string; html: string }>;
           pagesHtml?: string[];
+          discoveredOrderIds?: string[];
           stoppedByVerification: boolean;
         }
       | undefined;
@@ -337,11 +418,18 @@ export async function syncFullWalmartOrderHistory(options?: {
 
     let merged: WalmartPurchaseItem[] = [];
     let pagesScanned = 0;
+    const scannedOrderIds = new Set<string>();
+    const discoveredOrders: DiscoveredWalmartOrder[] = (payload.discoveredOrderIds ?? [])
+      .filter((id) => isRealWalmartOrderId(id))
+      .map((orderId) => ({ orderId }));
 
     if (Array.isArray(payload.pages)) {
       pagesScanned = payload.pages.length;
       for (const page of payload.pages) {
         const sourceKey = deriveSourceKey(page.path);
+        if (isRealWalmartOrderId(sourceKey)) {
+          scannedOrderIds.add(sourceKey);
+        }
         const pageItems = parseWalmartOrdersPageSinglePass(page.html, sourceKey);
         merged = mergeSyncedPurchaseHistory(merged, pageItems);
       }
@@ -358,6 +446,8 @@ export async function syncFullWalmartOrderHistory(options?: {
         items: [],
         pagesScanned,
         stoppedByVerification: payload.stoppedByVerification,
+        discoveredOrders,
+        scannedOrderIds: Array.from(scannedOrderIds),
         error: payload.stoppedByVerification
           ? 'Walmart asked for human verification — complete it in your Walmart tab, scroll your orders, and scan again.'
           : 'No purchased items found yet — scroll your Walmart orders or open an order and try again.',
@@ -368,6 +458,8 @@ export async function syncFullWalmartOrderHistory(options?: {
       items: merged,
       pagesScanned,
       stoppedByVerification: payload.stoppedByVerification,
+      discoveredOrders,
+      scannedOrderIds: Array.from(scannedOrderIds),
     };
   } catch {
     return {
@@ -422,14 +514,48 @@ export function subscribeAutoSyncedWalmartOrders(
   };
 }
 
+export async function clearStoredWalmartOrderProgress(): Promise<void> {
+  const api = getChromeApi();
+  try {
+    await api?.storage?.local?.remove([WALMART_DISCOVERED_ORDERS_KEY, WALMART_SCANNED_ORDERS_KEY]);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function isWalmartOrdersUrl(url?: string): boolean {
   if (!url) return false;
   return /https?:\/\/(?:www\.)?walmart\.com\/(orders|my-items|purchase-history)(\/|$|\?)/i.test(url);
 }
 
+function sanitizeDiscoveredOrders(raw: unknown): DiscoveredWalmartOrder[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DiscoveredWalmartOrder[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as { orderId?: unknown; orderDate?: unknown; discoveredAt?: unknown };
+    if (typeof entry.orderId === 'string' && isRealWalmartOrderId(entry.orderId)) {
+      out.push({
+        orderId: entry.orderId.trim(),
+        orderDate: typeof entry.orderDate === 'string' ? entry.orderDate : undefined,
+        discoveredAt: typeof entry.discoveredAt === 'string' ? entry.discoveredAt : undefined,
+      });
+    }
+  }
+  return out;
+}
+
+function sanitizeOrderIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((id): id is string => typeof id === 'string' && isRealWalmartOrderId(id))
+    .map((id) => id.trim());
+}
+
 /**
  * Inspects the active browser tab + the latest telemetry written by
- * `walmartObserver.js` so the Orders view can display clear live reading status.
+ * `walmartObserver.js` so the Orders view can display clear live reading status
+ * and hydrate any discovered or scanned orders captured while the panel was closed.
  */
 export async function getWalmartObserverStatus(): Promise<WalmartObserverStatus> {
   const api = getChromeApi();
@@ -448,19 +574,38 @@ export async function getWalmartObserverStatus(): Promise<WalmartObserverStatus>
   }
 
   const onWalmartOrdersPage = isWalmartOrdersUrl(activeTabUrl);
+  const activeTabOrderId = extractWalmartOrderIdFromUrl(activeTabUrl);
   let storedStatus: Partial<WalmartObserverStatus> | null = null;
+  let storedDiscoveredOrders: DiscoveredWalmartOrder[] = [];
+  let storedScannedOrderIds: string[] = [];
 
   try {
     if (api.storage?.local?.get) {
-      const data = await api.storage.local.get([WALMART_OBSERVER_STATUS_KEY]);
+      const data = await api.storage.local.get([
+        WALMART_OBSERVER_STATUS_KEY,
+        WALMART_DISCOVERED_ORDERS_KEY,
+        WALMART_SCANNED_ORDERS_KEY,
+      ]);
       const raw = data[WALMART_OBSERVER_STATUS_KEY];
       if (raw && typeof raw === 'object') {
         storedStatus = raw as Partial<WalmartObserverStatus>;
       }
+      storedDiscoveredOrders = sanitizeDiscoveredOrders(data[WALMART_DISCOVERED_ORDERS_KEY]);
+      storedScannedOrderIds = sanitizeOrderIdList(data[WALMART_SCANNED_ORDERS_KEY]);
     }
   } catch {
     // Ignore storage read errors
   }
+
+  const statusDiscovered = sanitizeDiscoveredOrders(storedStatus?.discoveredOrders);
+  const mergedDiscoveredMap = new Map<string, DiscoveredWalmartOrder>();
+  for (const order of [...storedDiscoveredOrders, ...statusDiscovered]) {
+    const prev = mergedDiscoveredMap.get(order.orderId);
+    if (!prev || (order.orderDate && (!prev.orderDate || order.orderDate > prev.orderDate))) {
+      mergedDiscoveredMap.set(order.orderId, order);
+    }
+  }
+  const discoveredOrders = Array.from(mergedDiscoveredMap.values());
 
   if (storedStatus && storedStatus.state) {
     return {
@@ -469,7 +614,14 @@ export async function getWalmartObserverStatus(): Promise<WalmartObserverStatus>
       pathname: storedStatus.pathname,
       visibleItemCount: typeof storedStatus.visibleItemCount === 'number' ? storedStatus.visibleItemCount : 0,
       newItemCount: typeof storedStatus.newItemCount === 'number' ? storedStatus.newItemCount : undefined,
-      orderLinksCount: typeof storedStatus.orderLinksCount === 'number' ? storedStatus.orderLinksCount : undefined,
+      orderLinksCount:
+        typeof storedStatus.orderLinksCount === 'number'
+          ? storedStatus.orderLinksCount
+          : discoveredOrders.length || undefined,
+      discoveredOrders: discoveredOrders.length > 0 ? discoveredOrders : undefined,
+      scannedOrderIds: storedScannedOrderIds.length > 0 ? storedScannedOrderIds : undefined,
+      activeOrderId: activeTabOrderId ?? storedStatus.activeOrderId,
+      completedOrderId: storedStatus.completedOrderId,
       updatedAt: storedStatus.updatedAt,
       activeTabUrl,
       onWalmartOrdersPage,
@@ -480,6 +632,9 @@ export async function getWalmartObserverStatus(): Promise<WalmartObserverStatus>
     state: onWalmartOrdersPage ? 'watching' : 'idle',
     url: activeTabUrl,
     visibleItemCount: 0,
+    discoveredOrders: discoveredOrders.length > 0 ? discoveredOrders : undefined,
+    scannedOrderIds: storedScannedOrderIds.length > 0 ? storedScannedOrderIds : undefined,
+    activeOrderId: activeTabOrderId,
     activeTabUrl,
     onWalmartOrdersPage,
   };
@@ -506,6 +661,7 @@ export function subscribeWalmartObserverStatus(
     if (msg.type === WALMART_OBSERVER_STATUS_MESSAGE && msg.status) {
       onStatus({
         ...msg.status,
+        activeOrderId: msg.status.activeOrderId ?? extractWalmartOrderIdFromUrl(msg.status.url),
         onWalmartOrdersPage: isWalmartOrdersUrl(msg.status.url),
         activeTabUrl: msg.status.url,
       });

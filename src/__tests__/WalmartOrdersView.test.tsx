@@ -164,4 +164,134 @@ describe('WalmartOrdersView — browsable order history & live extension status'
     expect(screen.getByText(/kerrygold pure irish unsalted butter/i)).toBeInTheDocument();
     expect(screen.getByText(/good seasons italian salad dressing/i)).toBeInTheDocument();
   });
+
+  it('guides the user to the next unscanned Walmart order, reuses the Walmart tab, and supports skipping & inspecting the queue', async () => {
+    const user = userEvent.setup();
+    const updateMock = vi.fn().mockResolvedValue({ id: 9 });
+    const onSkipOrder = vi.fn();
+
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: { id: 'forager-ext-test' },
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 9, url: 'https://www.walmart.com/orders' }]),
+        update: updateMock,
+        create: vi.fn(),
+      },
+      scripting: { executeScript: vi.fn() },
+    };
+
+    render(
+      <WalmartOrdersView
+        purchaseHistory={MOCK_HISTORY}
+        preferredSkus={{}}
+        observerStatus={{
+          state: 'watching',
+          url: 'https://www.walmart.com/orders',
+          pathname: '/orders',
+          visibleItemCount: 0,
+          orderLinksCount: 3,
+          onWalmartOrdersPage: true,
+        }}
+        orderQueue={{
+          discoveredOrders: [
+            { orderId: '20003333333333', orderDate: '2026-11-24' },
+            { orderId: '20002222222222', orderDate: '2026-11-17' },
+            { orderId: '20001111111111', orderDate: '2026-11-10' },
+          ],
+          scannedOrderIds: ['20003333333333'],
+          skippedOrderIds: [],
+        }}
+        lastSyncedAt={null}
+        firebaseEnabled={false}
+        firebaseUser={null}
+        onSignInWithGoogle={vi.fn()}
+        onImportHistory={vi.fn()}
+        onRemoveHistoryItem={vi.fn()}
+        onClearHistory={vi.fn()}
+        onSetPreferredSku={vi.fn()}
+        onRemovePreferredSku={vi.fn()}
+        onAddItemToList={vi.fn()}
+        onSkipOrder={onSkipOrder}
+      />,
+    );
+
+    expect(screen.getByText(/1 of 3 orders scanned/i)).toBeInTheDocument();
+    expect(screen.getByText(/2 left/i)).toBeInTheDocument();
+
+    // Clicking "Open next order" navigates the open Walmart tab directly to the next unscanned order
+    await user.click(screen.getByRole('button', { name: /open next order/i }));
+    expect(updateMock).toHaveBeenCalledWith(9, {
+      url: 'https://www.walmart.com/orders/20002222222222',
+      active: true,
+    });
+
+    // Clicking "Skip" marks that next order skipped
+    await user.click(screen.getByRole('button', { name: /^skip$/i }));
+    expect(onSkipOrder).toHaveBeenCalledWith('20002222222222');
+
+    // Expanding the queue shows scanned & remaining orders and allows opening any order directly
+    await user.click(screen.getByRole('button', { name: /queue \(3\)/i }));
+    expect(screen.getByText(/^scanned$/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /open order 20001111111111/i }));
+    expect(updateMock).toHaveBeenCalledWith(9, {
+      url: 'https://www.walmart.com/orders/20001111111111',
+      active: true,
+    });
+  });
+
+  it('prompts the user to go to the next Walmart Orders page once all discovered orders are scanned', async () => {
+    const user = userEvent.setup();
+    const updateMock = vi.fn().mockResolvedValue({ id: 9 });
+
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: { id: 'forager-ext-test' },
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 9, url: 'https://www.walmart.com/orders/20002222222222' }]),
+        update: updateMock,
+        create: vi.fn(),
+      },
+      scripting: { executeScript: vi.fn() },
+    };
+
+    render(
+      <WalmartOrdersView
+        purchaseHistory={MOCK_HISTORY}
+        preferredSkus={{}}
+        observerStatus={{
+          state: 'captured',
+          url: 'https://www.walmart.com/orders/20002222222222',
+          pathname: '/orders/20002222222222',
+          visibleItemCount: 8,
+          onWalmartOrdersPage: true,
+          activeOrderId: '20002222222222',
+          completedOrderId: '20002222222222',
+        }}
+        orderQueue={{
+          discoveredOrders: [
+            { orderId: '20003333333333', orderDate: '2026-11-24' },
+            { orderId: '20002222222222', orderDate: '2026-11-17' },
+          ],
+          scannedOrderIds: ['20003333333333', '20002222222222'],
+          skippedOrderIds: [],
+        }}
+        lastSyncedAt={null}
+        firebaseEnabled={false}
+        firebaseUser={null}
+        onSignInWithGoogle={vi.fn()}
+        onImportHistory={vi.fn()}
+        onRemoveHistoryItem={vi.fn()}
+        onClearHistory={vi.fn()}
+        onSetPreferredSku={vi.fn()}
+        onRemovePreferredSku={vi.fn()}
+        onAddItemToList={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/all 2 discovered orders scanned/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /back to orders list/i }));
+    expect(updateMock).toHaveBeenCalledWith(9, {
+      url: 'https://www.walmart.com/orders',
+      active: true,
+    });
+  });
 });

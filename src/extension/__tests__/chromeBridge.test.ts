@@ -4,11 +4,14 @@ import {
   importRecipeFromActiveTab,
   isChromeExtension,
   openWalmartCartBatchesInChrome,
+  openWalmartOrderInTab,
   subscribeWalmartObserverStatus,
   syncFullWalmartOrderHistory,
   syncWalmartOrdersFromActiveTab,
+  WALMART_DISCOVERED_ORDERS_KEY,
   WALMART_OBSERVER_STATUS_KEY,
   WALMART_OBSERVER_STATUS_MESSAGE,
+  WALMART_SCANNED_ORDERS_KEY,
 } from '../chromeBridge';
 
 type MockChrome = {
@@ -28,6 +31,7 @@ type MockChrome = {
   tabs?: {
     query: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>;
+    update?: ReturnType<typeof vi.fn>;
     onActivated?: {
       addListener: ReturnType<typeof vi.fn>;
       removeListener: ReturnType<typeof vi.fn>;
@@ -266,5 +270,58 @@ describe('chromeBridge', () => {
 
     unsub();
     expect(g.chrome.runtime?.onMessage?.removeListener).toHaveBeenCalled();
+  });
+
+  it('navigates the existing Walmart tab in-place when opening the next order', async () => {
+    const updateMock = vi.fn().mockResolvedValue({ id: 19 });
+    const createMock = vi.fn().mockResolvedValue({ id: 20 });
+    g.chrome = {
+      runtime: { id: 'forager-ext-id' },
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 19, url: 'https://www.walmart.com/orders' }]),
+        update: updateMock,
+        create: createMock,
+      },
+      scripting: { executeScript: vi.fn() },
+    };
+
+    const ok = await openWalmartOrderInTab('20001234567890');
+    expect(ok).toBe(true);
+    expect(updateMock).toHaveBeenCalledWith(19, {
+      url: 'https://www.walmart.com/orders/20001234567890',
+      active: true,
+    });
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it('hydrates discovered orders and scanned order IDs stored while the panel was closed', async () => {
+    g.chrome = {
+      runtime: { id: 'forager-ext-id' },
+      storage: {
+        local: {
+          get: vi.fn().mockResolvedValue({
+            [WALMART_OBSERVER_STATUS_KEY]: {
+              state: 'watching',
+              url: 'https://www.walmart.com/orders',
+              pathname: '/orders',
+              visibleItemCount: 0,
+            },
+            [WALMART_DISCOVERED_ORDERS_KEY]: [
+              { orderId: '20003333333333', orderDate: '2026-11-24' },
+              { orderId: '20002222222222', orderDate: '2026-11-17' },
+            ],
+            [WALMART_SCANNED_ORDERS_KEY]: ['20003333333333'],
+          }),
+        },
+      },
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 12, url: 'https://www.walmart.com/orders' }]),
+        create: vi.fn(),
+      },
+    };
+
+    const status = await getWalmartObserverStatus();
+    expect(status.discoveredOrders).toHaveLength(2);
+    expect(status.scannedOrderIds).toEqual(['20003333333333']);
   });
 });

@@ -8,6 +8,10 @@ import {
   mergeSyncedPurchaseHistory,
   type WalmartPurchaseItem,
 } from '../domain/walmartOrderHistory';
+import {
+  mergeOrderQueueState,
+  type WalmartOrderQueueState,
+} from '../domain/walmartOrderQueue';
 import type { GroceryItem, PlannedMeal, Recipe } from '../types/recipe';
 import { getFirebaseDb } from './firebaseClient';
 
@@ -20,6 +24,7 @@ export interface ForagerUserState {
   preferredSkus?: Record<string, string>;
   staplesLearning?: StaplesLearningMap;
   walmartHistory: WalmartPurchaseItem[];
+  walmartOrderQueue?: WalmartOrderQueueState;
   walmartFulfillment: WalmartFulfillment;
   walmartStoreId: string;
   updatedAt: string;
@@ -91,6 +96,7 @@ export function mergeLocalAndCloudState(
     preferredSkus: { ...(local.preferredSkus ?? {}), ...(cloud.preferredSkus ?? {}) },
     staplesLearning: mergeStaplesLearning(local.staplesLearning, cloud.staplesLearning),
     walmartHistory: mergedHistory,
+    walmartOrderQueue: mergeOrderQueueState(local.walmartOrderQueue, cloud.walmartOrderQueue),
     walmartFulfillment: cloud.walmartFulfillment || local.walmartFulfillment || 'pickup',
     walmartStoreId: cloud.walmartStoreId || local.walmartStoreId || '',
     updatedAt: new Date().toISOString(),

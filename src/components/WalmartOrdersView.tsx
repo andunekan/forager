@@ -1,8 +1,11 @@
 import { useMemo, useState } from 'react';
 import {
+  ArrowRight,
   Bookmark,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   ExternalLink,
@@ -11,6 +14,7 @@ import {
   RefreshCw,
   Search,
   ShoppingBag,
+  SkipForward,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -28,8 +32,17 @@ import {
   type WalmartPurchaseItem,
 } from '../domain/walmartOrderHistory';
 import {
+  EMPTY_ORDER_QUEUE,
+  formatShortOrderId,
+  getOrderQueueSummary,
+  type DiscoveredWalmartOrder,
+  type WalmartOrderQueueState,
+} from '../domain/walmartOrderQueue';
+import {
   isChromeExtension,
+  openWalmartOrderInTab,
   openWalmartOrdersTab,
+  returnToWalmartOrdersList,
   syncFullWalmartOrderHistory,
   type WalmartObserverStatus,
 } from '../extension/chromeBridge';
@@ -39,6 +52,7 @@ export interface WalmartOrdersViewProps {
   purchaseHistory: WalmartPurchaseItem[];
   preferredSkus: Record<string, string>;
   observerStatus: WalmartObserverStatus | null;
+  orderQueue?: WalmartOrderQueueState;
   lastSyncedAt: string | null;
   firebaseEnabled: boolean;
   firebaseUser: FirebaseUserSummary | null;
@@ -52,6 +66,10 @@ export interface WalmartOrdersViewProps {
   onRemovePreferredSku: (ingredientKey: string) => void;
   onAddItemToList: (item: WalmartPurchaseItem) => void;
   onRefreshObserverStatus?: () => Promise<void>;
+  onRecordScanOrders?: (discovered: DiscoveredWalmartOrder[], scannedIds: string[]) => void;
+  onSkipOrder?: (orderId: string) => void;
+  onUnskipOrder?: (orderId: string) => void;
+  onResetOrderQueue?: () => void;
 }
 
 type OrdersFilter = 'all' | 'frequent' | 'pinned';
@@ -99,6 +117,7 @@ export function WalmartOrdersView({
   purchaseHistory,
   preferredSkus,
   observerStatus,
+  orderQueue,
   lastSyncedAt,
   firebaseEnabled,
   firebaseUser,
@@ -112,17 +131,33 @@ export function WalmartOrdersView({
   onRemovePreferredSku,
   onAddItemToList,
   onRefreshObserverStatus,
+  onRecordScanOrders,
+  onSkipOrder,
+  onUnskipOrder,
+  onResetOrderQueue,
 }: WalmartOrdersViewProps) {
   const inExtension = isChromeExtension();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<OrdersFilter>('all');
   const [sortBy, setSortBy] = useState<OrdersSort>('frequency');
   const [syncing, setSyncing] = useState(false);
+  const [openingOrderId, setOpeningOrderId] = useState<string | null>(null);
+  const [showOrderQueue, setShowOrderQueue] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [pinningItemId, setPinningItemId] = useState<string | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [orderPaste, setOrderPaste] = useState('');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const queueSummary = useMemo(
+    () => getOrderQueueSummary(orderQueue ?? EMPTY_ORDER_QUEUE, observerStatus?.activeOrderId),
+    [orderQueue, observerStatus?.activeOrderId],
+  );
+  const hasGuidedNext = Boolean(queueSummary.nextOrder);
+  const progressPct =
+    queueSummary.total > 0
+      ? Math.round((queueSummary.scannedCount / queueSummary.total) * 100)
+      : 0;
 
   const pinnedBySku = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -212,7 +247,7 @@ export function WalmartOrdersView({
           tone: 'watching' as const,
           headline: `Connected to ${pageLabel} · ${observerStatus.orderLinksCount} order${observerStatus.orderLinksCount === 1 ? '' : 's'} detected`,
           detail:
-            'Walmart’s summary list hides individual product SKUs until opened. Click "Scan order history" to read items inside these orders, or open an order.',
+            'Walmart’s summary list hides individual product SKUs until opened. Click "Open next order" below to step through orders, or run a scan.',
         };
       }
       return {
@@ -244,6 +279,15 @@ export function WalmartOrdersView({
     };
   }, [inExtension, observerStatus, lastSyncedAt, purchaseHistory.length]);
 
+  const handleOpenOrder = async (orderId: string) => {
+    setOpeningOrderId(orderId);
+    try {
+      await openWalmartOrderInTab(orderId);
+    } finally {
+      setOpeningOrderId(null);
+    }
+  };
+
   const handleScanNow = async (replaceExisting = false) => {
     setSyncing(true);
     setFeedback(
@@ -253,6 +297,12 @@ export function WalmartOrdersView({
     );
     try {
       const result = await syncFullWalmartOrderHistory();
+      if (
+        onRecordScanOrders &&
+        ((result.discoveredOrders?.length ?? 0) > 0 || (result.scannedOrderIds?.length ?? 0) > 0)
+      ) {
+        onRecordScanOrders(result.discoveredOrders ?? [], result.scannedOrderIds ?? []);
+      }
       if (result.items.length > 0) {
         if (replaceExisting && onReplaceHistory) {
           onReplaceHistory(result.items);
@@ -381,7 +431,7 @@ export function WalmartOrdersView({
               </button>
               <button
                 type="button"
-                className="btn btn-sage btn-sm"
+                className={`btn btn-sm ${hasGuidedNext ? 'btn-surface' : 'btn-sage'}`}
                 disabled={syncing}
                 onClick={() => void handleScanNow(false)}
               >
@@ -432,6 +482,203 @@ export function WalmartOrdersView({
           </div>
         )}
       </div>
+
+      {/* Guided order-by-order walkthrough */}
+      {queueSummary.total > 0 && (
+        <div className="order-guide-card" aria-label="Order scan walkthrough">
+          <div className="order-guide-top">
+            <div className="order-guide-progress-text">
+              {queueSummary.remainingCount > 0 ? (
+                <>
+                  <span className="order-guide-count">
+                    {queueSummary.scannedCount} of {queueSummary.total} orders scanned
+                  </span>
+                  <span className="order-guide-meta">
+                    · {queueSummary.remainingCount} left
+                    {queueSummary.skippedCount > 0 ? ` · ${queueSummary.skippedCount} skipped` : ''}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Check size={14} className="order-guide-done-icon" aria-hidden="true" />
+                  <span className="order-guide-count">
+                    All {queueSummary.total} discovered orders scanned
+                  </span>
+                  {queueSummary.skippedCount > 0 && (
+                    <span className="order-guide-meta">· {queueSummary.skippedCount} skipped</span>
+                  )}
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              aria-expanded={showOrderQueue}
+              onClick={() => setShowOrderQueue((prev) => !prev)}
+            >
+              {showOrderQueue ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              Queue ({queueSummary.total})
+            </button>
+          </div>
+
+          <div
+            className="order-guide-bar"
+            role="progressbar"
+            aria-label="Walmart orders scanned"
+            aria-valuenow={queueSummary.scannedCount}
+            aria-valuemin={0}
+            aria-valuemax={queueSummary.total}
+          >
+            <div className="order-guide-bar-fill" style={{ width: `${progressPct}%` }} />
+          </div>
+
+          {queueSummary.nextOrder ? (
+            <div className="order-guide-body">
+              <div className="order-guide-next-info">
+                {observerStatus?.activeOrderId === queueSummary.nextOrder.orderId &&
+                observerStatus.state !== 'verification_gate' ? (
+                  <span>
+                    Reading <strong>{formatShortOrderId(queueSummary.nextOrder.orderId)}</strong>…
+                    items save automatically
+                  </span>
+                ) : (
+                  <span>
+                    {observerStatus?.completedOrderId &&
+                    observerStatus.completedOrderId !== queueSummary.nextOrder.orderId
+                      ? `Saved ${formatShortOrderId(observerStatus.completedOrderId)} · `
+                      : ''}
+                    Next up:{' '}
+                    <strong>{formatShortOrderId(queueSummary.nextOrder.orderId)}</strong>
+                    {queueSummary.nextOrder.orderDate
+                      ? ` · ${queueSummary.nextOrder.orderDate}`
+                      : ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="order-guide-actions">
+                <button
+                  type="button"
+                  className="btn btn-sage btn-sm"
+                  disabled={openingOrderId === queueSummary.nextOrder.orderId}
+                  onClick={() => void handleOpenOrder(queueSummary.nextOrder!.orderId)}
+                >
+                  Open next order
+                  <ArrowRight size={13} />
+                </button>
+                {onSkipOrder && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => onSkipOrder(queueSummary.nextOrder!.orderId)}
+                  >
+                    <SkipForward size={12} />
+                    Skip
+                  </button>
+                )}
+                {observerStatus?.activeOrderId && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void returnToWalmartOrdersList()}
+                  >
+                    Orders list
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="order-guide-body">
+              <span className="order-guide-next-info">
+                Scroll or open the next page on Walmart Orders to discover older orders.
+              </span>
+              <button
+                type="button"
+                className="btn btn-surface btn-sm"
+                onClick={() => void returnToWalmartOrdersList()}
+              >
+                <ExternalLink size={12} />
+                Back to Orders list
+              </button>
+            </div>
+          )}
+
+          {showOrderQueue && (
+            <div className="order-guide-queue">
+              <div className="order-guide-queue-list">
+                {queueSummary.items.map((entry) => (
+                  <div
+                    key={entry.orderId}
+                    className={`order-guide-queue-row order-guide-status-${entry.status}`}
+                  >
+                    <div className="order-guide-queue-main">
+                      <span className="order-guide-queue-mark" aria-hidden="true">
+                        {entry.status === 'scanned' ? (
+                          <Check size={12} />
+                        ) : entry.status === 'next' ? (
+                          <ArrowRight size={12} />
+                        ) : entry.status === 'skipped' ? (
+                          '—'
+                        ) : (
+                          '○'
+                        )}
+                      </span>
+                      <span className="order-guide-queue-id">
+                        {formatShortOrderId(entry.orderId)}
+                      </span>
+                      {entry.orderDate && (
+                        <span className="order-guide-queue-date">{entry.orderDate}</span>
+                      )}
+                      <span className="order-guide-queue-label">
+                        {entry.status === 'scanned'
+                          ? 'Scanned'
+                          : entry.status === 'next'
+                            ? 'Next'
+                            : entry.status === 'active'
+                              ? 'Reading'
+                              : entry.status === 'skipped'
+                                ? 'Skipped'
+                                : 'Pending'}
+                      </span>
+                    </div>
+                    <div className="order-guide-queue-actions">
+                      {entry.status === 'skipped' && onUnskipOrder && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => onUnskipOrder(entry.orderId)}
+                        >
+                          Restore
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Open order ${entry.orderId}`}
+                        onClick={() => void handleOpenOrder(entry.orderId)}
+                      >
+                        Open
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {onResetOrderQueue && (
+                <div className="order-guide-queue-footer">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={onResetOrderQueue}
+                  >
+                    Reset order queue
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Browsable order history list */}
       {purchaseHistory.length > 0 ? (

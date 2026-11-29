@@ -5,10 +5,14 @@
 (() => {
   const PENDING_KEY = 'forager.pendingWalmartSync';
   const STATUS_KEY = 'forager.walmartObserverStatus';
+  const DISCOVERED_ORDERS_KEY = 'forager.walmartDiscoveredOrders';
+  const SCANNED_ORDERS_KEY = 'forager.walmartScannedOrderIds';
   const SYNC_MESSAGE_TYPE = 'FORAGER_WALMART_AUTO_SYNC';
   const STATUS_MESSAGE_TYPE = 'FORAGER_WALMART_OBSERVER_STATUS';
 
   const REAL_ORDER_ID_RE = /^\d{8,24}$/;
+  const DATE_TEXT_RE =
+    /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b/i;
   const SKIP_JSON_KEY_RE =
     /recommend|carousel|sponsor|adunit|adverts?|beacons?|trending|related|similar|recentlyviewed|browsing|upsell|crosssell|peoplealso|inspired|promoted|seo|breadcrumbs?|navigation|header|footer|savedforlater|wishlist|registry|typeahead|suggestions|cartitems?/i;
   const EXCLUDED_DOM_SELECTOR =
@@ -170,22 +174,77 @@
     return fallbackSourceKey;
   }
 
-  function countOrderLinks() {
-    const orderIds = new Set();
+  function findDateNearElement(el) {
+    let cur = el;
+    for (let depth = 0; cur && depth < 6; depth += 1) {
+      const text = (cur.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text.length > 0 && text.length <= 420) {
+        const m = text.match(DATE_TEXT_RE);
+        if (m) {
+          const normalized = normalizeDateDay(m[1]);
+          if (normalized) return normalized;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return undefined;
+  }
+
+  function extractDiscoveredOrders(pageSourceKey) {
+    const byId = new Map();
+    const record = (orderId, orderDate) => {
+      if (!orderId || !REAL_ORDER_ID_RE.test(orderId)) return;
+      const cleanDate = normalizeDateDay(orderDate);
+      const prev = byId.get(orderId);
+      if (!prev) {
+        byId.set(orderId, { orderId, orderDate: cleanDate });
+      } else if (cleanDate && (!prev.orderDate || cleanDate > prev.orderDate)) {
+        byId.set(orderId, { orderId, orderDate: cleanDate });
+      }
+    };
+
+    if (REAL_ORDER_ID_RE.test(pageSourceKey)) {
+      record(pageSourceKey, extractPageFallbackDate());
+    }
+
     document.querySelectorAll('a[href*="/orders/"]').forEach((anchor) => {
+      if (anchor.closest(EXCLUDED_DOM_SELECTOR)) return;
       const href = anchor.getAttribute('href') || '';
       const m = href.match(/\/orders\/(\d{8,24})/);
-      if (m) orderIds.add(m[1]);
+      if (m) {
+        record(m[1], findDateNearElement(anchor));
+      }
     });
+
     const nextScript = document.getElementById('__NEXT_DATA__');
     if (nextScript && nextScript.textContent) {
-      const idRe = /"(?:orderId|displayId|groupId)"\s*:\s*"(\d{10,24})"/g;
-      let match;
-      while ((match = idRe.exec(nextScript.textContent)) !== null) {
-        orderIds.add(match[1]);
+      try {
+        const walkOrders = (node) => {
+          if (!node || typeof node !== 'object') return;
+          if (Array.isArray(node)) {
+            node.forEach(walkOrders);
+            return;
+          }
+          const oid = detectOrderIdOnObject(node);
+          if (oid) {
+            record(oid, detectOrderDateOnObject(node));
+          }
+          Object.entries(node).forEach(([k, val]) => {
+            if (SKIP_JSON_KEY_RE.test(k)) return;
+            if (val && typeof val === 'object') walkOrders(val);
+          });
+        };
+        walkOrders(JSON.parse(nextScript.textContent));
+      } catch {
+        const idRe = /"(?:orderId|displayId|groupId)"\s*:\s*"(\d{10,24})"/g;
+        let match;
+        while ((match = idRe.exec(nextScript.textContent)) !== null) {
+          record(match[1], undefined);
+        }
       }
     }
-    return orderIds.size;
+
+    return Array.from(byId.values());
   }
 
   function detectOrderIdOnObject(node) {
@@ -388,7 +447,54 @@
 
     const pageSourceKey = getPageSourceKey(currentUrl);
     const allItems = collectVisibleItems(pageSourceKey);
-    const orderLinksCount = countOrderLinks();
+    const discoveredOrders = extractDiscoveredOrders(pageSourceKey);
+    const orderLinksCount = discoveredOrders.length;
+    const activeOrderId = REAL_ORDER_ID_RE.test(pageSourceKey) ? pageSourceKey : undefined;
+    const pageHasRenderedContent =
+      allItems.length > 0 || (document.body?.innerText || '').trim().length > 200;
+    const completedOrderId =
+      activeOrderId && (allItems.length > 0 || (document.readyState === 'complete' && pageHasRenderedContent))
+        ? activeOrderId
+        : undefined;
+
+    // Persist discovered orders & scanned order IDs so progress survives even when the Side Panel is closed
+    try {
+      if (chrome.storage && chrome.storage.local && (discoveredOrders.length > 0 || completedOrderId)) {
+        const stored = await chrome.storage.local.get([DISCOVERED_ORDERS_KEY, SCANNED_ORDERS_KEY]);
+        const existingOrders = Array.isArray(stored[DISCOVERED_ORDERS_KEY])
+          ? stored[DISCOVERED_ORDERS_KEY]
+          : [];
+        const orderMap = new Map();
+        existingOrders.forEach((entry) => {
+          if (entry && REAL_ORDER_ID_RE.test(entry.orderId)) {
+            orderMap.set(entry.orderId, entry);
+          }
+        });
+        discoveredOrders.forEach((entry) => {
+          const prev = orderMap.get(entry.orderId);
+          if (!prev) {
+            orderMap.set(entry.orderId, entry);
+          } else if (entry.orderDate && (!prev.orderDate || entry.orderDate > prev.orderDate)) {
+            orderMap.set(entry.orderId, { ...prev, orderDate: entry.orderDate });
+          }
+        });
+
+        const existingScanned = Array.isArray(stored[SCANNED_ORDERS_KEY])
+          ? stored[SCANNED_ORDERS_KEY]
+          : [];
+        const scannedSet = new Set(existingScanned.filter((id) => REAL_ORDER_ID_RE.test(id)));
+        if (completedOrderId) {
+          scannedSet.add(completedOrderId);
+        }
+
+        await chrome.storage.local.set({
+          [DISCOVERED_ORDERS_KEY]: Array.from(orderMap.values()).slice(0, 250),
+          [SCANNED_ORDERS_KEY]: Array.from(scannedSet),
+        });
+      }
+    } catch {
+      // Ignore storage errors if extension reloaded
+    }
 
     // Only send items that have at least one unseen (orderKey, itemId) observation
     const freshItems = [];
@@ -472,6 +578,9 @@
       visibleItemCount: allItems.length,
       newItemCount: freshItems.length,
       orderLinksCount,
+      discoveredOrders,
+      activeOrderId,
+      completedOrderId,
       updatedAt: new Date().toISOString(),
     });
   }

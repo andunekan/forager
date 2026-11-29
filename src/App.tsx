@@ -43,6 +43,17 @@ import {
   type WalmartPurchaseItem,
 } from './domain/walmartOrderHistory';
 import {
+  EMPTY_ORDER_QUEUE,
+  markOrderSkipped,
+  markOrdersScanned,
+  mergeDiscoveredOrders,
+  syncScannedFromHistory,
+  unskipOrder,
+  type DiscoveredWalmartOrder,
+  type WalmartOrderQueueState,
+} from './domain/walmartOrderQueue';
+import {
+  clearStoredWalmartOrderProgress,
   getWalmartObserverStatus,
   isChromeExtension,
   openExtensionFullTab,
@@ -79,6 +90,7 @@ const STORAGE_KEYS = {
   staplesLearning: 'forager.staplesLearning.v1',
   stapleSelections: 'forager.stapleSelections.v1',
   walmartHistory: 'forager.walmartHistory.v1',
+  walmartOrderQueue: 'forager.walmartOrderQueue.v1',
   walmartLastSyncAt: 'forager.walmartLastSyncAt.v1',
   fulfillment: 'forager.walmartFulfillment.v1',
   storeId: 'forager.walmartStoreId.v1',
@@ -129,6 +141,9 @@ export default function App() {
   const [walmartHistory, setWalmartHistory] = useState<WalmartPurchaseItem[]>(() =>
     loadFromStorage(STORAGE_KEYS.walmartHistory, [], 'meadow.walmartHistory.v1'),
   );
+  const [walmartOrderQueue, setWalmartOrderQueue] = useState<WalmartOrderQueueState>(() =>
+    loadFromStorage(STORAGE_KEYS.walmartOrderQueue, EMPTY_ORDER_QUEUE),
+  );
   const [walmartFulfillment, setWalmartFulfillment] = useState<WalmartFulfillment>(() =>
     loadFromStorage(STORAGE_KEYS.fulfillment, 'pickup', 'meadow.walmartFulfillment.v1'),
   );
@@ -152,6 +167,11 @@ export default function App() {
   const applyingRemoteRef = useRef(false);
   const firebaseEnabled = isFirebaseConfigured();
 
+  const effectiveOrderQueue = useMemo(
+    () => syncScannedFromHistory(walmartOrderQueue, walmartHistory),
+    [walmartOrderQueue, walmartHistory],
+  );
+
   const currentUserStateRef = useRef<ForagerUserState>({
     recipes,
     plan,
@@ -161,6 +181,7 @@ export default function App() {
     preferredSkus,
     staplesLearning,
     walmartHistory,
+    walmartOrderQueue: effectiveOrderQueue,
     walmartFulfillment,
     walmartStoreId,
     updatedAt: '',
@@ -176,6 +197,7 @@ export default function App() {
       preferredSkus,
       staplesLearning,
       walmartHistory,
+      walmartOrderQueue: effectiveOrderQueue,
       walmartFulfillment,
       walmartStoreId,
       updatedAt: new Date().toISOString(),
@@ -189,6 +211,7 @@ export default function App() {
     preferredSkus,
     staplesLearning,
     walmartHistory,
+    effectiveOrderQueue,
     walmartFulfillment,
     walmartStoreId,
   ]);
@@ -210,6 +233,10 @@ export default function App() {
   );
   useEffect(() => saveToStorage(STORAGE_KEYS.walmartHistory, walmartHistory), [walmartHistory]);
   useEffect(
+    () => saveToStorage(STORAGE_KEYS.walmartOrderQueue, effectiveOrderQueue),
+    [effectiveOrderQueue],
+  );
+  useEffect(
     () => saveToStorage(STORAGE_KEYS.walmartLastSyncAt, lastWalmartSyncAt),
     [lastWalmartSyncAt],
   );
@@ -219,6 +246,22 @@ export default function App() {
   // Automatically merge Walmart order items & live observer status while browsing walmart.com/orders
   useEffect(() => {
     if (!isChromeExtension()) return;
+    const applyObserverQueueUpdates = (status: WalmartObserverStatus) => {
+      const discovered = status.discoveredOrders ?? [];
+      const scanned: string[] = [
+        ...(status.scannedOrderIds ?? []),
+        ...(status.completedOrderId ? [status.completedOrderId] : []),
+      ];
+      if (discovered.length === 0 && scanned.length === 0) return;
+      setWalmartOrderQueue((prev) => {
+        let next = mergeDiscoveredOrders(prev, discovered);
+        if (scanned.length > 0) {
+          next = markOrdersScanned(next, scanned);
+        }
+        return next;
+      });
+    };
+
     const unsubItems = subscribeAutoSyncedWalmartOrders((incoming) => {
       if (incoming.length === 0) return;
       setWalmartHistory((prev) => mergeSyncedPurchaseHistory(prev, incoming));
@@ -232,6 +275,7 @@ export default function App() {
     });
     const unsubStatus = subscribeWalmartObserverStatus((status) => {
       setObserverStatus(status);
+      applyObserverQueueUpdates(status);
     });
     return () => {
       unsubItems();
@@ -266,6 +310,7 @@ export default function App() {
       setPreferredSkus(next.preferredSkus || {});
       setStaplesLearning(next.staplesLearning || {});
       setWalmartHistory(next.walmartHistory || []);
+      setWalmartOrderQueue(next.walmartOrderQueue || EMPTY_ORDER_QUEUE);
       setWalmartFulfillment(next.walmartFulfillment || 'pickup');
       setWalmartStoreId(next.walmartStoreId || '');
       window.setTimeout(() => {
@@ -322,6 +367,7 @@ export default function App() {
     preferredSkus,
     staplesLearning,
     walmartHistory,
+    walmartOrderQueue,
     walmartFulfillment,
     walmartStoreId,
   ]);
@@ -581,7 +627,35 @@ export default function App() {
 
   const handleClearWalmartHistory = () => {
     setWalmartHistory([]);
+    setWalmartOrderQueue((prev) => ({ ...prev, scannedOrderIds: [] }));
     showToast('Cleared saved Walmart order history');
+  };
+
+  const handleRecordScanOrders = (
+    discovered: DiscoveredWalmartOrder[],
+    scannedIds: string[],
+  ) => {
+    setWalmartOrderQueue((prev) => {
+      let next = mergeDiscoveredOrders(prev, discovered);
+      if (scannedIds.length > 0) {
+        next = markOrdersScanned(next, scannedIds);
+      }
+      return next;
+    });
+  };
+
+  const handleSkipOrder = (orderId: string) => {
+    setWalmartOrderQueue((prev) => markOrderSkipped(prev, orderId));
+  };
+
+  const handleUnskipOrder = (orderId: string) => {
+    setWalmartOrderQueue((prev) => unskipOrder(prev, orderId));
+  };
+
+  const handleResetOrderQueue = () => {
+    setWalmartOrderQueue(EMPTY_ORDER_QUEUE);
+    void clearStoredWalmartOrderProgress();
+    showToast('Reset Walmart order queue');
   };
 
   const handleAddHistoryItemToList = (item: WalmartPurchaseItem) => {
@@ -603,6 +677,14 @@ export default function App() {
   const handleRefreshObserverStatus = async () => {
     const status = await getWalmartObserverStatus();
     setObserverStatus(status);
+    const discovered = status.discoveredOrders ?? [];
+    const scanned: string[] = [
+      ...(status.scannedOrderIds ?? []),
+      ...(status.completedOrderId ? [status.completedOrderId] : []),
+    ];
+    if (discovered.length > 0 || scanned.length > 0) {
+      handleRecordScanOrders(discovered, scanned);
+    }
   };
 
   return (
@@ -997,6 +1079,7 @@ export default function App() {
             purchaseHistory={walmartHistory}
             preferredSkus={preferredSkus}
             observerStatus={observerStatus}
+            orderQueue={effectiveOrderQueue}
             lastSyncedAt={lastWalmartSyncAt}
             firebaseEnabled={firebaseEnabled}
             firebaseUser={firebaseUser}
@@ -1012,6 +1095,10 @@ export default function App() {
             onRemovePreferredSku={handleRemovePreferredSku}
             onAddItemToList={handleAddHistoryItemToList}
             onRefreshObserverStatus={handleRefreshObserverStatus}
+            onRecordScanOrders={handleRecordScanOrders}
+            onSkipOrder={handleSkipOrder}
+            onUnskipOrder={handleUnskipOrder}
+            onResetOrderQueue={handleResetOrderQueue}
           />
         )}
       </main>
