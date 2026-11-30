@@ -231,6 +231,51 @@ export const SAMPLE_SPREADSHEET_CSV = [
   '"Honey Citrus Salad",2,10,"4 cups baby arugula; 2 blood oranges; 1/2 cup shaved fennel; 2 tbsp olive oil; 1 tbsp honey; 2 tbsp toasted almonds","Arrange arugula and sliced oranges on a platter; Whisk olive oil with honey and drizzle over; Finish with fennel and toasted almonds","Great alongside miso salmon"',
 ].join('\n');
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  rsquo: '’',
+  lsquo: '‘',
+  rdquo: '”',
+  ldquo: '“',
+  hellip: '…',
+  deg: '°',
+  frac12: '1/2',
+  frac14: '1/4',
+  frac34: '3/4',
+  frac13: '1/3',
+  frac23: '2/3',
+  frac18: '1/8',
+  times: '×',
+};
+
+export function decodeHtmlEntities(value: string): string {
+  if (!value || !value.includes('&')) return value;
+  return value.replace(/&(#x?[0-9a-f]+|[a-z0-9]+);/gi, (full, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const code = Number.parseInt(entity.slice(2), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+    }
+    if (entity.startsWith('#')) {
+      const code = Number.parseInt(entity.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+    }
+    return NAMED_HTML_ENTITIES[entity.toLowerCase()] ?? full;
+  });
+}
+
+function stripHtmlTags(value: string): string {
+  return decodeHtmlEntities(value.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function parseIsoDurationMinutes(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined;
   const match = value.match(/PT(?:(\d+)H)?(?:(\d+)M)?/i);
@@ -244,11 +289,46 @@ function parseIsoDurationMinutes(value: unknown): number | undefined {
   return total > 0 ? total : undefined;
 }
 
+function scoreImageCandidate(url: string, explicitWidth?: number): number {
+  if (explicitWidth && Number.isFinite(explicitWidth)) return explicitWidth;
+  // Prefer original full-size URLs over small resized thumbnails (e.g. ?fit=225%2C225)
+  const fitMatch = url.match(/[?&](?:fit|resize|w|width)=(\d+)/i);
+  if (fitMatch) {
+    return Number.parseInt(fitMatch[1], 10) || 0;
+  }
+  const dimSuffix = url.match(/-(\d{2,4})x(\d{2,4})\.[a-z]{3,4}(?:$|\?)/i);
+  if (dimSuffix) {
+    return Number.parseInt(dimSuffix[1], 10) || 0;
+  }
+  return 1600;
+}
+
 function extractImageUrl(img: unknown): string | undefined {
-  if (typeof img === 'string') return img;
-  if (Array.isArray(img) && img.length > 0) return extractImageUrl(img[0]);
+  if (typeof img === 'string') return img.trim() || undefined;
+  if (Array.isArray(img) && img.length > 0) {
+    let bestUrl: string | undefined;
+    let bestScore = -1;
+    for (const item of img) {
+      let url: string | undefined;
+      let width: number | undefined;
+      if (typeof item === 'string') {
+        url = item.trim();
+      } else if (item && typeof item === 'object' && 'url' in item) {
+        const obj = item as { url?: unknown; width?: unknown };
+        if (typeof obj.url === 'string') url = obj.url.trim();
+        if (typeof obj.width === 'number') width = obj.width;
+      }
+      if (!url) continue;
+      const score = scoreImageCandidate(url, width);
+      if (score > bestScore) {
+        bestScore = score;
+        bestUrl = url;
+      }
+    }
+    return bestUrl;
+  }
   if (img && typeof img === 'object' && 'url' in img && typeof (img as { url: unknown }).url === 'string') {
-    return (img as { url: string }).url;
+    return (img as { url: string }).url.trim() || undefined;
   }
   return undefined;
 }
@@ -256,18 +336,19 @@ function extractImageUrl(img: unknown): string | undefined {
 function extractInstructions(instructions: unknown): string[] {
   if (!instructions) return [];
   if (typeof instructions === 'string') {
-    return splitListField(instructions);
+    return splitListField(stripHtmlTags(instructions));
   }
   if (Array.isArray(instructions)) {
     const out: string[] = [];
     for (const item of instructions) {
       if (typeof item === 'string') {
-        const cleaned = item.trim();
+        const cleaned = stripHtmlTags(item);
         if (cleaned) out.push(cleaned);
       } else if (item && typeof item === 'object') {
         const obj = item as Record<string, unknown>;
         if (typeof obj.text === 'string' && obj.text.trim()) {
-          out.push(obj.text.trim());
+          const cleaned = stripHtmlTags(obj.text);
+          if (cleaned) out.push(cleaned);
         } else if (Array.isArray(obj.itemListElement)) {
           out.push(...extractInstructions(obj.itemListElement));
         }
@@ -276,6 +357,16 @@ function extractInstructions(instructions: unknown): string[] {
     return out;
   }
   return [];
+}
+
+function isSchemaRecipeType(type: unknown): boolean {
+  if (typeof type === 'string') {
+    return type === 'Recipe' || /(?:^|\/|:)Recipe$/i.test(type);
+  }
+  if (Array.isArray(type)) {
+    return type.some((t) => isSchemaRecipeType(t));
+  }
+  return false;
 }
 
 function findRecipeJsonLd(node: unknown): Record<string, unknown> | null {
@@ -289,29 +380,78 @@ function findRecipeJsonLd(node: unknown): Record<string, unknown> | null {
   }
   if (typeof node === 'object') {
     const obj = node as Record<string, unknown>;
-    const type = obj['@type'];
-    const isRecipe =
-      type === 'Recipe' ||
-      (Array.isArray(type) && type.includes('Recipe'));
-    if (isRecipe) return obj;
-    if (obj['@graph']) {
-      return findRecipeJsonLd(obj['@graph']);
+    if (isSchemaRecipeType(obj['@type'])) return obj;
+    for (const nestedKey of ['@graph', 'mainEntity', 'mainEntityOfPage']) {
+      if (obj[nestedKey]) {
+        const found = findRecipeJsonLd(obj[nestedKey]);
+        if (found) return found;
+      }
     }
   }
   return null;
 }
 
+function parseRecipeMicrodataFallback(html: string, sourceUrl?: string): Recipe | null {
+  const rawIngredients: string[] = [];
+  const ingRe =
+    /<[^>]+(?:itemprop=["']recipeIngredient["']|class=["'][^"']*(?:wprm-recipe-ingredient|tasty-recipes-ingredients-body)[^"']*["'])[^>]*>([\s\S]*?)<\/(?:li|span|p|div)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = ingRe.exec(html)) !== null) {
+    const cleaned = stripHtmlTags(m[1]).replace(/^[•\-*]\s*/, '').trim();
+    if (cleaned.length >= 2 && cleaned.length <= 200) {
+      rawIngredients.push(cleaned);
+    }
+  }
+
+  if (rawIngredients.length < 2) return null;
+
+  const steps: string[] = [];
+  const stepRe =
+    /<[^>]+(?:itemprop=["']recipeInstructions["']|class=["'][^"']*(?:wprm-recipe-instruction-text)[^"']*["'])[^>]*>([\s\S]*?)<\/(?:li|span|p|div)>/gi;
+  while ((m = stepRe.exec(html)) !== null) {
+    const cleaned = stripHtmlTags(m[1]).trim();
+    if (cleaned.length >= 8) {
+      steps.push(cleaned);
+    }
+  }
+
+  const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i);
+  const titleTag = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  const ogImage = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+
+  const title = stripHtmlTags(
+    ogTitle?.[1] || titleTag?.[1]?.replace(/\s*[-|–].*$/, '') || (sourceUrl ? titleFromUrl(sourceUrl) : 'Imported Recipe'),
+  );
+  const now = new Date().toISOString();
+
+  return {
+    id: createId('rec'),
+    title: title || 'Imported Recipe',
+    image: ogImage?.[1]?.trim() || undefined,
+    servings: 4,
+    ingredients: rawIngredients.map((i) => parseIngredient(i)),
+    steps: steps.length > 0 ? steps : ['Follow source recipe instructions.'],
+    notes: '',
+    sourceUrl,
+    sourceType: 'url',
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 export function parseRecipeFromHtml(html: string, sourceUrl?: string): Recipe | null {
-  const scriptRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  const scriptRegex =
+    /<script[^>]*type=["']?application\/ld\+json(?:;[^"'>\s]*)?["']?[^>]*>([\s\S]*?)<\/script>/gi;
   let match: RegExpExecArray | null;
 
   while ((match = scriptRegex.exec(html)) !== null) {
     try {
-      const json = JSON.parse(match[1].trim());
+      const rawJson = match[1].trim();
+      const json = JSON.parse(rawJson);
       const recipeNode = findRecipeJsonLd(json);
       if (recipeNode) {
         const now = new Date().toISOString();
-        const title = String(recipeNode.name ?? 'Imported Recipe').trim();
+        const title = stripHtmlTags(String(recipeNode.name ?? 'Imported Recipe')) || 'Imported Recipe';
         const yieldVal = Array.isArray(recipeNode.recipeYield)
           ? recipeNode.recipeYield[0]
           : recipeNode.recipeYield;
@@ -322,7 +462,7 @@ export function parseRecipeFromHtml(html: string, sourceUrl?: string): Recipe | 
           parseIsoDurationMinutes(recipeNode.prepTime);
 
         const rawIngredients = Array.isArray(recipeNode.recipeIngredient)
-          ? recipeNode.recipeIngredient.map((i) => String(i).trim()).filter(Boolean)
+          ? recipeNode.recipeIngredient.map((i) => stripHtmlTags(String(i))).filter(Boolean)
           : [];
 
         const steps = extractInstructions(recipeNode.recipeInstructions);
@@ -347,10 +487,14 @@ export function parseRecipeFromHtml(html: string, sourceUrl?: string): Recipe | 
     }
   }
 
-  // Graceful fallback to page <title> if no JSON-LD Recipe found
+  // Fallback to schema.org microdata or WordPress recipe plugin HTML markup
+  const microdata = parseRecipeMicrodataFallback(html, sourceUrl);
+  if (microdata) return microdata;
+
+  // Graceful fallback to page <title> if no structured Recipe found
   const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
   if (titleMatch) {
-    const cleanTitle = titleMatch[1].replace(/\s*[-|–].*$/, '').trim();
+    const cleanTitle = stripHtmlTags(titleMatch[1]).replace(/\s*[-|–].*$/, '').trim();
     if (cleanTitle) {
       const now = new Date().toISOString();
       return {
@@ -369,6 +513,352 @@ export function parseRecipeFromHtml(html: string, sourceUrl?: string): Recipe | 
   }
 
   return null;
+}
+
+function stripMarkdownInline(value: string): string {
+  return decodeHtmlEntities(
+    value
+      .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/\\([*_`~[\]()#+-])/g, '$1')
+      .replace(/(\*\*|__)(.*?)\1/g, '$2')
+      .replace(/(\*|_)(.*?)\1/g, '$2')
+      .replace(/`([^`]+)`/g, '$1'),
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanMarkdownIngredientLine(line: string): string {
+  const withoutBullet = line.trim().replace(/^[-*+•]\s*(?:\[[ xX]\]\s*)?/, '');
+  return stripMarkdownInline(withoutBullet)
+    .replace(/\s*\(\$\d+(?:\.\d{1,2})?\)\s*$/, '')
+    .replace(/\*+$/, '')
+    .trim();
+}
+
+function parseMinutesFromText(text: string): number | undefined {
+  const hourMatch = text.match(/(\d+)\s*(?:hr|hrs|hour|hours)\b/i);
+  const minMatch = text.match(/(\d+)\s*(?:min|mins|minute|minutes)\b/i);
+  const hours = hourMatch ? Number.parseInt(hourMatch[1], 10) : 0;
+  const mins = minMatch ? Number.parseInt(minMatch[1], 10) : 0;
+  const total = hours * 60 + mins;
+  return total > 0 ? total : undefined;
+}
+
+function isUsefulRecipePhotoUrl(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  if (
+    /(?:amazon\.com|media-amazon\.com|youtube\.com|youtu\.be|vimeo\.com|pinterest\.com|facebook\.com|gravatar\.com|doubleclick|googlesyndication|adthrive|mediavine|logo|avatar|icon|badge|pixel|\.svg(?:\?|$))/i.test(
+      url,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function extractBestMarkdownImage(markdown: string): string | undefined {
+  const imgRe = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
+  let bestUrl: string | undefined;
+  let bestScore = -1;
+  let m: RegExpExecArray | null;
+  while ((m = imgRe.exec(markdown)) !== null) {
+    const url = m[1].trim();
+    if (!isUsefulRecipePhotoUrl(url)) continue;
+    const score = scoreImageCandidate(url);
+    if (score > bestScore) {
+      bestScore = score;
+      bestUrl = url;
+    }
+  }
+  return bestUrl;
+}
+
+function countMeasuredIngredients(items: string[]): number {
+  return items.filter((item) =>
+    /^(\d|½|¼|¾|⅓|⅔|⅛)/.test(item) ||
+    /\b(cups?|tbsp|tsp|tablespoons?|teaspoons?|oz|ounces?|lbs?|pounds?|grams?|kg|ml|cloves?|cans?|packages?|pinch|to taste)\b/i.test(
+      item,
+    ),
+  ).length;
+}
+
+/**
+ * Parses a recipe from clean Markdown (such as output from defuddle.md,
+ * urltomarkdown, or Jina Reader), focusing on the structured recipe card
+ * rather than blog preamble text.
+ */
+export function parseRecipeFromMarkdown(markdown: string, sourceUrl?: string): Recipe | null {
+  if (!markdown || markdown.trim().length < 60) return null;
+
+  let body = markdown.replace(/\r\n/g, '\n');
+  let title = '';
+
+  // 1. Parse optional YAML frontmatter (`--- ... ---`)
+  const fmMatch = body.match(/^---\n([\s\S]*?)\n---\n?/);
+  if (fmMatch) {
+    const fm = fmMatch[1];
+    const titleLine = fm.match(/^title:\s*(.+)$/im);
+    if (titleLine) {
+      title = decodeHtmlEntities(titleLine[1].trim().replace(/^["']|["']$/g, '').trim());
+    }
+    body = body.slice(fmMatch[0].length);
+  }
+
+  const lines = body.split('\n');
+
+  const isHeading = (line: string) => /^#{1,6}\s+/.test(line.trim());
+  const headingText = (line: string) =>
+    stripMarkdownInline(line.trim().replace(/^#{1,6}\s+/, '')).replace(/:$/, '').trim();
+  const isInstructionsHeading = (line: string) =>
+    isHeading(line) &&
+    /^(?:instructions?|directions?|method|steps?|preparation|how to make\b.*)$/i.test(headingText(line));
+  const isExactInstructionsHeading = (line: string) =>
+    isHeading(line) &&
+    /^(?:instructions?|directions?|method|steps?|preparation)$/i.test(headingText(line));
+  const isIngredientsHeading = (line: string) =>
+    isHeading(line) && /^ingredients?\b/i.test(headingText(line));
+  const isExactIngredientsHeading = (line: string) =>
+    isHeading(line) && /^ingredients?$/i.test(headingText(line));
+  const isStopSectionHeading = (line: string) =>
+    isHeading(line) &&
+    /^(?:instructions?|directions?|method|steps?|preparation|notes?|recipe notes?|nutrition|video|equipment|related|more\s+|comments?|leave a|faq|frequently asked)/i.test(
+      headingText(line),
+    );
+  const isListItem = (line: string) => /^[-*+•]\s+/.test(line.trim());
+  const isCheckboxItem = (line: string) => /^[-*+]\s+\[[ xX]\]\s+/.test(line.trim());
+
+  // Collect candidate ingredient blocks
+  interface IngredientBlock {
+    startLine: number;
+    endLine: number;
+    items: string[];
+    score: number;
+  }
+  const candidateBlocks: IngredientBlock[] = [];
+
+  // Candidate Strategy A: Explicit `### Ingredients` headings
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!isIngredientsHeading(lines[i])) continue;
+    const exactHeading = isExactIngredientsHeading(lines[i]);
+    const collected: string[] = [];
+    let endLine = i;
+
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const trimmed = lines[j].trim();
+      if (!trimmed) continue;
+      if (isStopSectionHeading(trimmed)) break;
+      if (trimmed === '---' && collected.length >= 2) break;
+      if (isHeading(trimmed)) {
+        // Allow ingredient sub-group headings like "#### For the sauce"
+        if (/^for\s+the\b|topping|sauce|dressing|broth|marinade|glaze|garnish/i.test(headingText(trimmed))) {
+          continue;
+        }
+        if (collected.length >= 2) break;
+        continue;
+      }
+      if (isListItem(trimmed)) {
+        const cleaned = cleanMarkdownIngredientLine(trimmed);
+        if (cleaned.length >= 2 && cleaned.length <= 180) {
+          collected.push(cleaned);
+          endLine = j;
+        }
+      }
+    }
+
+    if (collected.length >= 2) {
+      const measured = countMeasuredIngredients(collected);
+      const score = (exactHeading ? 50 : 10) + measured * 6 + collected.length;
+      candidateBlocks.push({ startLine: i, endLine, items: collected, score });
+    }
+  }
+
+  // Candidate Strategy B: Checkbox/measured ingredient block directly preceding `### Instructions`
+  // (Handles Tasty Recipes / Pinch of Yum where the recipe card omits an explicit "Ingredients" heading)
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!isExactInstructionsHeading(lines[i])) continue;
+    const collected: string[] = [];
+    let startLine = i;
+    let seenList = false;
+
+    for (let j = i - 1; j >= Math.max(0, i - 80); j -= 1) {
+      const trimmed = lines[j].trim();
+      if (!trimmed || trimmed === '---') {
+        if (seenList && collected.length >= 2 && trimmed === '---') break;
+        continue;
+      }
+      if (isCheckboxItem(trimmed) || isListItem(trimmed)) {
+        const cleaned = cleanMarkdownIngredientLine(trimmed);
+        if (
+          cleaned.length >= 2 &&
+          cleaned.length <= 180 &&
+          !/^(?:total time|prep time|cook time|yield|servings?|category|method|cuisine|author)\s*:/i.test(
+            cleaned,
+          )
+        ) {
+          collected.unshift(cleaned);
+          startLine = j;
+          seenList = true;
+          continue;
+        }
+      }
+      if (seenList) break;
+    }
+
+    if (collected.length >= 2) {
+      const measured = countMeasuredIngredients(collected);
+      const hasCheckboxes = lines
+        .slice(startLine, i)
+        .some((l) => isCheckboxItem(l.trim()));
+      const score = (hasCheckboxes ? 65 : 25) + measured * 7 + collected.length;
+      candidateBlocks.push({ startLine, endLine: i - 1, items: collected, score });
+    }
+  }
+
+  if (candidateBlocks.length === 0) return null;
+
+  candidateBlocks.sort((a, b) => b.score - a.score || b.startLine - a.startLine);
+  const bestIngredients = candidateBlocks[0];
+
+  // Find the Instructions heading closest AFTER bestIngredients (preferring exact `Instructions`)
+  let instructionsIdx = -1;
+  for (let i = bestIngredients.endLine; i < lines.length; i += 1) {
+    if (isExactInstructionsHeading(lines[i])) {
+      instructionsIdx = i;
+      break;
+    }
+  }
+  if (instructionsIdx === -1) {
+    for (let i = bestIngredients.endLine; i < lines.length; i += 1) {
+      if (isInstructionsHeading(lines[i])) {
+        instructionsIdx = i;
+        break;
+      }
+    }
+  }
+
+  const steps: string[] = [];
+  if (instructionsIdx >= 0) {
+    for (let i = instructionsIdx + 1; i < lines.length; i += 1) {
+      const raw = lines[i].trim();
+      if (!raw) continue;
+      if (raw.startsWith('<iframe') || /^!\[[^\]]*\]\([^)]+\)$/.test(raw)) continue;
+      if (raw === '---' && steps.length > 0) break;
+      if (isHeading(raw)) {
+        const ht = headingText(raw);
+        if (
+          /^(?:notes?|recipe notes?|nutrition|keywords?|equipment|video|more\s+|did you make|comments?|related|leave a|rate this)/i.test(
+            ht,
+          )
+        ) {
+          break;
+        }
+        // Allow step subheadings without breaking if no steps yet
+        if (steps.length > 0 && /^#{1,2}\s/.test(raw)) break;
+        continue;
+      }
+      if (/^(?:prep time|cook time|total time|category|method|cuisine|keywords?|% daily value)\s*:?/i.test(raw)) {
+        if (steps.length > 0) break;
+        continue;
+      }
+
+      const isNumberedOrBullet = /^(?:\d+[.)]|[-*+•])\s+/.test(raw);
+      const cleaned = stripMarkdownInline(raw.replace(/^(?:\d+[.)]|[-*+•])\s+/, ''));
+      if (cleaned.length < 8) continue;
+
+      if (isNumberedOrBullet || steps.length === 0) {
+        steps.push(cleaned);
+      } else {
+        // Append continuation paragraph lines cleanly
+        steps.push(cleaned);
+      }
+    }
+  }
+
+  // Extract Notes if present after instructions
+  const noteLines: string[] = [];
+  const notesSearchStart = instructionsIdx >= 0 ? instructionsIdx + 1 : bestIngredients.endLine;
+  for (let i = notesSearchStart; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (isHeading(trimmed) && /^(?:recipe\s+)?notes?$/i.test(headingText(trimmed))) {
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const line = lines[j].trim();
+        if (!line) continue;
+        if (isHeading(line) || line === '---') break;
+        if (
+          /^(?:[-*]\s*)?(?:prep time|cook time|total time|category|method|cuisine|keywords?|% daily value|daily value)/i.test(
+            line,
+          )
+        ) {
+          break;
+        }
+        const cleaned = stripMarkdownInline(line.replace(/^[-*+•]\s+/, ''));
+        if (cleaned) noteLines.push(cleaned);
+        if (noteLines.length >= 4) break;
+      }
+      break;
+    }
+  }
+
+  // Extract metadata (servings & time) from the recipe card window around bestIngredients
+  const metaWindow = lines
+    .slice(Math.max(0, bestIngredients.startLine - 40), Math.min(lines.length, bestIngredients.endLine + 60))
+    .join('\n');
+
+  let servings = 4;
+  const yieldMatch =
+    metaWindow.match(/(?:yield|servings?)\s*:?\s*(?:makes\s+)?(\d+)/i) ||
+    body.match(/(?:yield|servings?)\s*:?\s*(?:makes\s+)?(\d+)/i);
+  if (yieldMatch) {
+    servings = Number.parseInt(yieldMatch[1], 10) || 4;
+  }
+
+  let prepMinutes: number | undefined;
+  const totalTimeMatch = metaWindow.match(/total(?:\s*time)?\s*:?\s*([^\n]+)/i);
+  if (totalTimeMatch) {
+    prepMinutes = parseMinutesFromText(totalTimeMatch[1]);
+  }
+  if (!prepMinutes) {
+    const prepMatch = metaWindow.match(/prep(?:\s*time)?\s*:?\s*([^\n]+)/i);
+    const cookMatch = metaWindow.match(/cook(?:\s*time)?\s*:?\s*([^\n]+)/i);
+    const pMin = prepMatch ? parseMinutesFromText(prepMatch[1]) ?? 0 : 0;
+    const cMin = cookMatch ? parseMinutesFromText(cookMatch[1]) ?? 0 : 0;
+    if (pMin + cMin > 0) prepMinutes = pMin + cMin;
+  }
+
+  if (!title) {
+    for (let i = bestIngredients.startLine - 1; i >= Math.max(0, bestIngredients.startLine - 30); i -= 1) {
+      if (/^#{1,2}\s+/.test(lines[i].trim())) {
+        const candidate = headingText(lines[i]);
+        if (candidate && !/^ingredients?$/i.test(candidate)) {
+          title = candidate;
+          break;
+        }
+      }
+    }
+  }
+  if (!title) {
+    title = sourceUrl ? titleFromUrl(sourceUrl) : 'Imported Recipe';
+  }
+
+  const now = new Date().toISOString();
+  return {
+    id: createId('rec'),
+    title,
+    image: extractBestMarkdownImage(body),
+    servings,
+    prepMinutes,
+    ingredients: bestIngredients.items.map((item) => parseIngredient(item)),
+    steps: steps.length > 0 ? steps : ['Follow source recipe instructions.'],
+    notes: noteLines.join('\n'),
+    sourceUrl,
+    sourceType: 'url',
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 const UNIT_PATTERN =

@@ -4,7 +4,11 @@
   "version": "1.0.0",
   "description": "Save recipes from any tab, plan one meal per day, and send your weekly groceries straight to Walmart Pickup.",
   "permissions": ["sidePanel", "activeTab", "scripting", "storage"],
-  "host_permissions": ["https://www.walmart.com/*"],
+  "host_permissions": [
+    "https://www.walmart.com/*",
+    "https://*/*",
+    "http://*/*"
+  ],
   "action": {
     "default_title": "Open Forager",
     "default_icon": {

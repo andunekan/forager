@@ -132,9 +132,26 @@ function parseNumberToken(token: string): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+function findTopLevelComma(value: string): number {
+  let depth = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === '(' || ch === '[') depth += 1;
+    else if ((ch === ')' || ch === ']') && depth > 0) depth -= 1;
+    else if (ch === ',' && depth === 0) return i;
+  }
+  return -1;
+}
+
+const LEADING_ADJECTIVE_BEFORE_COMMA =
+  /^(?:boneless|skinless|fresh|unsalted|salted|large|medium|small|extra-large|cold|warm|hot|dried|frozen|canned|organic|ripe|raw|whole|plain|lean|thick|thin|sweet|sharp|mild|softened|melted|chilled|packed|light|dark)$/i;
+
 export function parseIngredient(rawInput: string, id?: string): Ingredient {
   const raw = rawInput.trim().replace(/^[•\-*]\s*/, '');
-  const normalized = normalizeFractions(raw);
+  const normalized = normalizeFractions(raw).replace(
+    /^(\d+)\s+and\s+(\d+\/\d+)\b/i,
+    '$1 $2',
+  );
 
   // Match leading quantity: mixed number, fraction, range, or decimal
   const qtyRegex = /^((?:\d+\s+\d+\/\d+)|(?:\d+\/\d+)|(?:\d+(?:\.\d+)?\s*[-–]\s*\d+(?:\.\d+)?)|(?:\d+(?:\.\d+)?))\s+(.*)$/;
@@ -148,12 +165,16 @@ export function parseIngredient(rawInput: string, id?: string): Ingredient {
     rest = qtyMatch[2].trim();
   }
 
-  // Split optional preparation after comma
+  // Split optional preparation after top-level comma (never split inside parentheses
+  // or after a lone leading adjective like "boneless, skinless chicken breasts")
   let preparation: string | undefined;
-  const commaIdx = rest.indexOf(',');
+  const commaIdx = findTopLevelComma(rest);
   if (commaIdx > 0) {
-    preparation = rest.slice(commaIdx + 1).trim() || undefined;
-    rest = rest.slice(0, commaIdx).trim();
+    const beforeComma = rest.slice(0, commaIdx).trim();
+    if (!LEADING_ADJECTIVE_BEFORE_COMMA.test(beforeComma)) {
+      preparation = rest.slice(commaIdx + 1).trim() || undefined;
+      rest = beforeComma;
+    }
   }
 
   // Check if first word is a known unit
